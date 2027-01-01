@@ -1710,7 +1710,6 @@ struct apple_dcp {
 	bool sleep_v27_unhandled;
 	bool s2r_active;
 	bool s2r_stopped;
-	bool t8152_s2r_stopped;
 	bool s2r_hdmi_irq_disabled;
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
@@ -1750,7 +1749,10 @@ struct apple_dcp {
 	bool sleep_13_5_ext_released;
 	/* The 13.5 link sleep's answer; outlives a timed-out wait (a late ACK). */
 	struct completion s2r_13_5_a500_done;
-	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
+	/*
+	 * The sleep engine stops it after its last refusal, see dcp_commit_stop_arm() and
+	 * dcp_t8152_commit_stop().
+	 */
 	bool commit_stop_armed;
 	/*
 	 * Its last system suspend left the firmware running and its domains on
@@ -2271,6 +2273,8 @@ struct apple_dcp {
 	struct mutex hdmi_converter_lock;
 	struct delayed_work hdmi_converter_off_wq;
 	bool hdmi_converter_on;
+	/* T8152: boot time at which the last deep sleep's suspend switched it off */
+	ktime_t hdmi_converter_slept;
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 

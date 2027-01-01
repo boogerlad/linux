@@ -1140,6 +1140,13 @@ ASAHI_TESTS = {
                                      'mark-live-crashed', 'skip-idle-undo',
                                      'skip-fixed-hdmi-reconnect', 'skip-dptx-settle',
                                      'separate-dptx-deadlines', 'dptx-wait-ignores-crash'), []),
+    # The T8152's displays stop only at the commit of a deep sleep, and a refused one leaves them running.
+    'dcp-t8152-commit-stop-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-release', 'idle-unreleased', 'release-unpolled', 'keep-run',
+                                     'read-before-stop', 'last-message-unread', 'not-marked-down',
+                                     'failure-unreported', 'check-misses-crash', 'check-misses-call',
+                                     'no-last-check', 'keep-failed-registration', 'after-the-gpu',
+                                     'never-ready', 'refused-as-stopped', 'keep-registration'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',

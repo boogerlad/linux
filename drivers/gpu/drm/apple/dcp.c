@@ -14015,6 +14015,7 @@ void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 	};
 	unsigned int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_quiesce_endpoints, dcp);
 	if (con)
 		flush_work(&con->hotplug_wq);
 	if (port && port != con)
@@ -14140,6 +14141,7 @@ static void dcp_s2r_ext_dptx_settle(struct apple_dcp *dcp, ktime_t deadline, con
 	unsigned int i;
 	int busy;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_dptx_settle, dcp, deadline, when);
 	for (;;) {
 		apple_rtkit_poll(dcp->rtk);
 		apple_rtkit_flush_rx(dcp->rtk);
@@ -16796,6 +16798,7 @@ static bool dcp_commit_stop_disarm(struct apple_dcp *dcp)
 {
 	bool stopped;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_commit_stop_disarm, dcp);
 	if (!dcp->commit_stop_armed)
 		return false;
 	dcp->commit_stop_armed = false;
@@ -17660,6 +17663,12 @@ static void dcp_sleep_dp2hdmi_off(struct apple_dcp *dcp)
  * PSD (no apple,display-power words): stopping the firmware through RTKit lets
  * it drop its PSD votes before deep sleep, and sleep_return warm-restarts it
  * on wake.
+ *
+ * An idled firmware starts again only once its power was off, and only a sleep
+ * takes it off here. Stopped for a sleep that is then refused, it stays down and
+ * its display dark. The release of the AP link is as final: after it the firmware
+ * can't call Linux any more, and nothing takes it back. So the suspend only
+ * quiets the firmware, and the sleep's commit stops it, after the last refusal.
  */
 static bool dcp_t8152_s2r_sleep(const struct apple_dcp *dcp)
 {
@@ -17673,18 +17682,72 @@ static bool dcp_t8152_s2r_sleep(const struct apple_dcp *dcp)
 	       dcp->v27_methods[dcpep_unnamed_500].tag[0];
 }
 
+/*
+ * At the sleep's commit, with interrupts off and one CPU up: release the AP link, without
+ * which the firmware doesn't answer the idle, then idle it and clear its CPU's run bit,
+ * twice as the sleep driver does. A CPU that didn't idle can send until then, so the mailbox
+ * is read for the last time after it. The sleep goes on if this fails, and the sleep driver
+ * says so after the wake.
+ */
+static int dcp_t8152_commit_stop(void *data)
+{
+	struct apple_dcp *dcp = data;
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	unsigned int us;
+	int ret;
+
+	apple_rtkit_polled_begin(dcp->rtk);
+	ret = iomfb_s2r_500_polled_v27(dcp);
+	apple_rtkit_polled_end(dcp->rtk);
+	if (!ret)
+		ret = apple_rtkit_sleep_idle_polled(dcp->rtk, control, &us);
+	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	apple_rtkit_mailbox_recv_off(dcp->rtk);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+
+	return ret;
+}
+
+/*
+ * The last moment to refuse the sleep, for a firmware that would not idle at the commit: it
+ * has crashed since the suspend, or a call of either side is still open.
+ */
+static int dcp_t8152_commit_check(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	return READ_ONCE(dcp->crashed) || !iomfb_channels_idle(dcp) ? -EBUSY : 0;
+}
+
+/* Hand the stop, and the check before it, to the sleep driver. */
+static int dcp_t8152_commit_register(struct apple_dcp *dcp)
+{
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_t8152_commit_register, dcp);
+	ret = apple_sleep_coproc_register_first(dcp->dev, dcp_t8152_commit_stop, dcp);
+	if (ret)
+		return ret;
+	ret = apple_sleep_coproc_set_last_check(dcp->dev, dcp_t8152_commit_check);
+	if (ret) {
+		apple_sleep_coproc_unregister(dcp->dev);
+		return ret;
+	}
+	/* Before the GPU's stop, which its .prepare has registered already. */
+	apple_sleep_coproc_set_early(dcp->dev);
+	apple_sleep_coproc_set_ready(dcp->dev, true);
+
+	return 0;
+}
+
 static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 {
-	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
-	void __iomem *status = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS;
 	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
 	ktime_t settle;
 	int ret;
 
-	KUNIT_STATIC_STUB_REDIRECT(dcp_t8152_s2r_suspend, dcp);
 	if (IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg))
-		return 0;
-	if (dcp->t8152_s2r_stopped)
 		return 0;
 	if (READ_ONCE(dcp->crashed))
 		return -EBUSY;
@@ -17744,23 +17807,6 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 	if (ret)
 		goto err_unwind_running;
 
-	ret = dcp_s2r_500(dcp);
-	if (ret) {
-		dev_err(dcp->dev, "T8152 S2R: no reply to A500: %d\n", ret);
-		if (fixed_hdmi)
-			dcp_typec_route_unpark(dcp);
-		else
-			dcp_fabric_sleep_done(dcp);
-		WRITE_ONCE(dcp->crashed, true);
-		return ret == -ETIMEDOUT ? -EBUSY : ret;
-	}
-
-	usleep_range(5000, 6000);
-	if (iomfb_wait_channels_idle(dcp, 100))
-		dev_warn(dcp->dev, "T8152 S2R: firmware calls still in flight before idle\n");
-	apple_rtkit_poll(dcp->rtk);
-	apple_rtkit_flush_rx(dcp->rtk);
-
 	dcp_s2r_find_darts(dcp);
 	if (dcp->s2r_disp_dart) {
 		ret = dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, true);
@@ -17779,38 +17825,25 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 		}
 	}
 
-	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
+	ret = dcp_t8152_commit_register(dcp);
 	if (ret) {
-		u32 ctrl = readl(control);
-		u32 stat = readl(status);
-		bool running = !READ_ONCE(dcp->crashed) &&
-			       (ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN);
-
 		if (dcp->s2r_dcp_dart)
 			dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, false);
 		if (dcp->s2r_disp_dart)
 			dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
 		dcp_s2r_put_darts(dcp);
-		dev_err(dcp->dev, "T8152 S2R: firmware did not go idle: %d, control %#x status %#x\n",
-			ret, ctrl, stat);
-		if (running) {
-			dcp_s2r_idle_undo(dcp);
-			goto err_unwind_running;
-		}
-		if (fixed_hdmi)
-			dcp_typec_route_unpark(dcp);
-		else
-			dcp_fabric_sleep_done(dcp);
-		WRITE_ONCE(dcp->crashed, true);
-		return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
+		dev_err(dcp->dev, "T8152 S2R: no stop registered for the commit: %d\n", ret);
+		goto err_unwind_running;
 	}
 
 	dcp_s2r_put_darts(dcp);
-	dcp->t8152_s2r_stopped = true;
-	WRITE_ONCE(dcp->s2r_fw_down, true);
+	dcp->commit_stop_armed = true;
 	dcp_pmc_forget(dcp);
-	dev_info(dcp->dev, "T8152 S2R: firmware stopped (control %#x status %#x)\n",
-		 readl(control), readl(status));
+	/*
+	 * The firmware runs until the commit, so its power stays. Its audio block's may go
+	 * (sleep_fw_runs stays clear): it is off whenever nothing plays.
+	 */
+	device_set_wakeup_path(dcp->dev);
 	return 0;
 
 err_unwind_running:
@@ -17828,25 +17861,28 @@ err_unwind_running:
 	return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
 }
 
+/*
+ * The suspend switched the HDMI converter off, and a sleep can be refused right after it. Off
+ * for less than this the converter may keep its power, and with it the state of its last link.
+ * t8152_hdmi.c has it off as long between two displays.
+ */
+#define DCP_T8152_CONVERTER_OFF_MS	50
+
+static void dcp_t8152_converter_wait(struct apple_dcp *dcp)
+{
+	s64 left = DCP_T8152_CONVERTER_OFF_MS * USEC_PER_MSEC -
+		   ktime_us_delta(ktime_get_boottime(), dcp->hdmi_converter_slept);
+
+	if (left > 0)
+		fsleep(left);
+}
+
 static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
+	bool stopped = dcp_commit_stop_disarm(dcp);
 	int ret;
-
-	if (!dcp->t8152_s2r_stopped)
-		return 0;
-	if (IS_ERR_OR_NULL(dcp->rtk) || IS_ERR_OR_NULL(dcp->coproc_reg))
-		return 0;
-	/*
-	 * After a refused sleep the firmware has idled with its power kept and
-	 * cannot warm-restart without a real power loss. Leave it stopped (and
-	 * its DARTs dark) so the next real sleep restarts it cleanly on wake.
-	 */
-	if (!pm_resume_via_firmware()) {
-		dev_info(dcp->dev, "T8152 S2R: sleep refused, keeping firmware stopped until next sleep\n");
-		return 0;
-	}
 
 	dcp_s2r_find_darts(dcp);
 	if (dcp->s2r_dcp_dart)
@@ -17855,13 +17891,19 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 		dcp_s2r_dart_power_dark(dcp->s2r_disp_dart, false);
 	dcp_s2r_put_darts(dcp);
 
-	iomfb_opaque_x_restarted(dcp);
-	iomfb_v27_prc_restarted(dcp);
-	iomfb_edr_poweroff_v27(dcp);
-	iomfb_v27_idle_cache_reset(dcp);
+	if (stopped) {
+		iomfb_opaque_x_restarted(dcp);
+		iomfb_v27_prc_restarted(dcp);
+		iomfb_edr_poweroff_v27(dcp);
+		iomfb_v27_idle_cache_reset(dcp);
 
-	ret = dcp_s2r_ext_rtkit_wake(dcp, control, false);
-	dev_info(dcp->dev, "T8152 S2R: resume ret=%d\n", ret);
+		ret = dcp_s2r_ext_rtkit_wake(dcp, control, false);
+		dev_info(dcp->dev, "T8152 S2R: resume ret=%d\n", ret);
+	} else {
+		/* Refused before the commit: the firmware still runs, unless it crashed since. */
+		ret = READ_ONCE(dcp->crashed) ? -EIO : 0;
+		dev_info(dcp->dev, "T8152 S2R: sleep refused: firmware runs on: %d\n", ret);
+	}
 	if (fixed_hdmi)
 		dcp_typec_route_unpark(dcp);
 	if (ret) {
@@ -17874,12 +17916,11 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->crashed, true);
 		if (!fixed_hdmi)
 			dcp_fabric_sleep_done(dcp);
-		dev_warn(dcp->dev, "T8152 S2R: firmware did not restart (%d); display stays off until next sleep or reboot\n",
+		dev_warn(dcp->dev, "T8152 S2R: firmware not back (%d); display stays off until reboot\n",
 			 ret);
 		return 0;
 	}
 
-	dcp->t8152_s2r_stopped = false;
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	scoped_guard(mutex, &dcp->hpd_mutex) {
@@ -17889,7 +17930,9 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 	iomfb_pause_presentation(dcp, false);
 	dcp_enable_typec_work(dcp);
 	if (fixed_hdmi) {
-		dcp_fabric_hdmi_reinit(dcp, "after deep sleep");
+		/* After a refused sleep as well: its converter has been off. */
+		dcp_t8152_converter_wait(dcp);
+		dcp_fabric_hdmi_reinit(dcp, stopped ? "after deep sleep" : "after a refused sleep");
 		dcp_fixed_hdmi_reconnect(dcp, false);
 		dcp_fabric_hdmi_converter_idle(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);
@@ -17946,11 +17989,14 @@ static int dcp_platform_suspend(struct device *dev)
 		/*
 		 * The firmware starts afresh after the sleep. With an HDMI converter
 		 * that ran on, a TV that uses an FRL link had no signal then (J873g):
-		 * no new link was started. Off now, the converter boots for the
-		 * connect in dcp_t8152_s2r_resume(), which powers it up.
+		 * no new link was started. Off now, with the display released, the
+		 * converter boots for the connect in dcp_t8152_s2r_resume(), which
+		 * powers it up.
 		 */
-		if (!ret)
+		if (dcp->commit_stop_armed) {
 			dcp_fabric_hdmi_converter_sleep_off(dcp);
+			dcp->hdmi_converter_slept = ktime_get_boottime();
+		}
 		return ret;
 	}
 
@@ -18400,7 +18446,7 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_iboot_resume(dcp);
 	if (dcp->ext272)
 		return dcp_ext272_resume(dcp);
-	if (dcp->t8152_s2r_stopped)
+	if (dcp->commit_stop_armed && dcp_t8152_s2r_sleep(dcp))
 		return dcp_t8152_s2r_resume(dcp);
 
 	if (dcp_v27_sleep_selected(dcp) && dcp_v27_sleep_active(dcp))
