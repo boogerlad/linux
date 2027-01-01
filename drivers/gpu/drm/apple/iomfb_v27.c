@@ -735,6 +735,14 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 #include "iomfb_template.c"
 
+/* iomfb_s2r_500_v27() with interrupts off, see iomfb_call_polled(). */
+int iomfb_s2r_500_polled_v27(struct apple_dcp *dcp)
+{
+	const u32 val = 0xaaaa0000;
+
+	return iomfb_call_polled(dcp, &dcp_methods[dcpep_unnamed_500], &val, sizeof(val));
+}
+
 static_assert(sizeof(struct dcp_v27_rt_bw_extended_reply) == 0x2c);
 
 /*

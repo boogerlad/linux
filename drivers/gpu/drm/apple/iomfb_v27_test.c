@@ -24,7 +24,9 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_probe_helper.h>
+#include <kunit/device.h>
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -6383,6 +6385,126 @@ static void v27_idle_t6041_panel_test(struct kunit *test)
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 }
 
+/* A command as it goes out: the packet in the shared memory, then its message */
+struct v27_polled_test {
+	struct apple_dcp dcp;
+	u8 packet[64];
+	u64 message, mask, want;
+	unsigned int sent;
+	int ret;
+};
+
+static void v27_polled_test_sent(struct v27_polled_test *t, u8 endpoint, u64 message)
+{
+	KUNIT_EXPECT_EQ(kunit_get_current_test(), endpoint, IOMFB_ENDPOINT);
+	memcpy(t->packet, t->dcp.shmem, sizeof(t->packet));
+	t->message = message;
+	t->sent++;
+}
+
+static int v27_polled_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
+{
+	v27_polled_test_sent(container_of(dcp, struct v27_polled_test, dcp), endpoint, message);
+	return 0;
+}
+
+static int v27_polled_test_exchange(struct apple_dcp *dcp, u8 endpoint, u64 message,
+				    u64 mask, u64 want)
+{
+	struct v27_polled_test *t = container_of(dcp, struct v27_polled_test, dcp);
+
+	v27_polled_test_sent(t, endpoint, message);
+	t->mask = mask;
+	t->want = want;
+	return t->ret;
+}
+
+static struct v27_polled_test *v27_polled_test_init(struct kunit *test)
+{
+	struct v27_polled_test *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	dcp = &t->dcp;
+	dcp->dev = kunit_device_register(test, "dcp-v27-polled");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->test_send = v27_polled_test_send;
+	kunit_activate_static_stub(test, dcp_polled_exchange, v27_polled_test_exchange);
+	return t;
+}
+
+static u64 v27_polled_test_msg(enum dcp_context_id context, u64 flags)
+{
+	return FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_MSG) |
+	       FIELD_PREP(IOMFB_MSG_CONTEXT, context) | flags;
+}
+
+/*
+ * The AP link's release with interrupts off is the same packet and the same message as the
+ * one pushed with them on. Only the answer to it ends the wait. With a call of either side
+ * still open nothing is written over it, and nothing is sent.
+ */
+static void v27_release_polled_test(struct kunit *test)
+{
+	static const u8 reversed[] = { 3, 2, 1, 0 };
+	struct v27_polled_test *t = v27_polled_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+	const struct dcp_method_entry *release = &dcp->v27_methods[dcpep_unnamed_500];
+	struct dcp_channel *channels[] = {
+		&dcp->ch_cmd, &dcp->ch_cb, &dcp->ch_oobcmd,
+		&dcp->ch_oobcb, &dcp->ch_async, &dcp->ch_oobasync,
+	};
+	u8 pushed[sizeof(t->packet)];
+	u32 arg = 0xaaaa0000;
+	u64 message;
+	int i;
+
+	KUNIT_ASSERT_EQ(test, iomfb_test_push_context(dcp, DCP_CONTEXT_CMD, release, sizeof(arg),
+						      0, &arg, NULL, NULL, false), 0);
+	KUNIT_ASSERT_EQ(test, t->sent, 1U);
+	memcpy(pushed, t->packet, sizeof(pushed));
+	message = t->message;
+	for (i = 0; i < ARRAY_SIZE(reversed); i++)
+		KUNIT_EXPECT_EQ(test, pushed[i], release->tag[reversed[i]]);
+
+	dcp->ch_cmd.depth = 0;
+	memset(dcp->shmem, 0, sizeof(t->packet));
+	KUNIT_EXPECT_EQ(test, iomfb_s2r_500_polled_v27(dcp), 0);
+	KUNIT_ASSERT_EQ(test, t->sent, 2U);
+	KUNIT_EXPECT_MEMEQ(test, t->packet, pushed, sizeof(pushed));
+	KUNIT_EXPECT_EQ(test, t->message, message);
+
+	message = v27_polled_test_msg(DCP_CONTEXT_CMD, IOMFB_MSG_ACK);
+	KUNIT_EXPECT_EQ(test, message & t->mask, t->want);
+	message = v27_polled_test_msg(DCP_CONTEXT_OOBCMD, IOMFB_MSG_ACK);
+	KUNIT_EXPECT_NE(test, message & t->mask, t->want);
+	message = v27_polled_test_msg(DCP_CONTEXT_CB, 0);
+	KUNIT_EXPECT_NE(test, message & t->mask, t->want);
+	message = v27_polled_test_msg(DCP_CONTEXT_CMD, 0);
+	KUNIT_EXPECT_NE(test, message & t->mask, t->want);
+
+	t->ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, iomfb_s2r_500_polled_v27(dcp), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, t->sent, 3U);
+
+	t->ret = 0;
+	memset(dcp->shmem, 0x5a, sizeof(t->packet));
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		channels[i]->depth = 1;
+		KUNIT_EXPECT_EQ_MSG(test, iomfb_s2r_500_polled_v27(dcp), -EBUSY, "channel %d", i);
+		channels[i]->depth = 0;
+	}
+	KUNIT_EXPECT_EQ(test, t->sent, 3U);
+	KUNIT_EXPECT_NULL(test, memchr_inv(dcp->shmem, 0x5a, sizeof(t->packet)));
+	KUNIT_EXPECT_EQ(test, iomfb_s2r_500_polled_v27(dcp), 0);
+	KUNIT_EXPECT_EQ(test, t->sent, 4U);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -6463,6 +6585,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_3plane_indicator_present_test),
 	KUNIT_CASE(v27_3plane_indicator_refuses_overlay_test),
 	KUNIT_CASE(v27_idle_t6041_panel_test),
+	KUNIT_CASE(v27_release_polled_test),
 	{}
 };
 

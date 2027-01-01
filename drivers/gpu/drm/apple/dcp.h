@@ -198,6 +198,7 @@ void dcp_update_connector_dimensions(struct apple_dcp *dcp,
 /* May sleep on 14.7/ext26 mailboxes; uses atomic sends on other firmware. */
 int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message);
 void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message);
+int dcp_polled_exchange(struct apple_dcp *dcp, u8 endpoint, u64 message, u64 mask, u64 want);
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
 void dcp_typec_attach_deferred(struct apple_dcp *dcp);

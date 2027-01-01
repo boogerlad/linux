@@ -2865,6 +2865,13 @@ void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	dcp_send_message_ret(dcp, endpoint, message);
 }
 
+/* A message and its answer with interrupts off: apple_rtkit_polled_exchange(). */
+int dcp_polled_exchange(struct apple_dcp *dcp, u8 endpoint, u64 message, u64 mask, u64 want)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_polled_exchange, dcp, endpoint, message, mask, want);
+	return apple_rtkit_polled_exchange(dcp->rtk, endpoint, message, mask, want);
+}
+
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;

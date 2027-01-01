@@ -108,6 +108,8 @@ int dcp_push_try(struct apple_dcp *dcp, bool oob, const struct dcp_method_entry 
 void dcp_push(struct apple_dcp *dcp, bool oob, const struct dcp_method_entry *call,
 		     u32 in_len, u32 out_len, void *data, dcp_callback_t cb,
 		     void *cookie);
+int iomfb_call_polled(struct apple_dcp *dcp, const struct dcp_method_entry *call,
+		      const void *in, u32 in_len);
 
 /* Parse a callback tag "D123" into the ID 123. Returns -EINVAL on failure. */
 int dcp_parse_tag(char tag[4]);

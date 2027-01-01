@@ -3826,6 +3826,39 @@ void dcp_push(struct apple_dcp *dcp, bool oob,
 }
 
 /*
+ * One command without an output, sent and answered with interrupts off and one
+ * CPU up, where neither the queue nor the receive work runs: for the stop at a
+ * sleep's commit, between apple_rtkit_polled_begin() and apple_rtkit_polled_end().
+ * For firmware 27, whose methods have only one tag. Nothing answers a call that
+ * the firmware makes meanwhile.
+ *
+ * Return: 0 once the firmware has answered, -EBUSY with nothing sent if a call
+ * of either side is still open, or the error of the exchange.
+ */
+int iomfb_call_polled(struct apple_dcp *dcp, const struct dcp_method_entry *call,
+		      const void *in, u32 in_len)
+{
+	const u64 mask = IOMFB_MESSAGE_TYPE | IOMFB_MSG_CONTEXT | IOMFB_MSG_ACK;
+	void *out = dcp->shmem + dcp_tx_offset(DCP_CONTEXT_CMD);
+	struct dcp_packet_header header = {
+		.tag = { call->tag[3], call->tag[2], call->tag[1], call->tag[0] },
+		.in_len = in_len,
+	};
+
+	/* The packet would go over the one that is still being worked on. */
+	if (!iomfb_channels_idle(dcp))
+		return -EBUSY;
+	memcpy(out, &header, sizeof(header));
+	memcpy(out + sizeof(header), in, in_len);
+	/* As in apple_rtkit_send_message(): the packet first, then the doorbell. */
+	dma_wmb();
+
+	return dcp_polled_exchange(dcp, IOMFB_ENDPOINT,
+				   dcpep_msg(DCP_CONTEXT_CMD, sizeof(header) + in_len, 0),
+				   mask, dcpep_ack(DCP_CONTEXT_CMD) & mask);
+}
+
+/*
  * Push one command on the independent OOB command stream while a transaction
  * on the command stream is still pending (dcp_push() would queue it behind
  * that transaction). For queries the firmware serves concurrently, such as a
