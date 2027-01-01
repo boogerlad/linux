@@ -797,6 +797,8 @@ mod suite {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
             sleep::policy_flags(ok!(chip::select_t8142_for_opp_count(14))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(ok!(chip::lookup_by_id(0x8152))) =>
+                sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_PSD_POWER,
             sleep::policy_flags(t6040) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
             sleep::policy_flags(t6041) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
         );
@@ -883,6 +885,17 @@ mod suite {
             }));
             eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
         }
+        let services_expected = [
+            Raise, RaiseAscs, Restart(Gfx1), Restart(Gfx), PowerOnDone(Gfx), PowerOnDone(Gfx1),
+        ];
+        let (mut m6_seen, mut m6_count) = ([None; 10], 0);
+        ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(0x8152)), |step| {
+            if let Some(slot) = m6_seen.get_mut(m6_count) { *slot = Some(step); }
+            m6_count += 1;
+            Ok(())
+        }));
+        eqs!(m6_count => services_expected.len(),
+             &m6_seen[..m6_count] => &services_expected.map(Some)[..]);
         let v26_expected = [Raise, Auto, Pmp, Gating, Restart(Gfx)];
         for id in [0x6040, 0x6041] {
             let (mut v26_seen, mut v26_count) = ([None; 10], 0);

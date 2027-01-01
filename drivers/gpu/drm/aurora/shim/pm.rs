@@ -12,12 +12,13 @@ use kernel::error::{from_err_ptr, to_result, Result};
 use kernel::ffi::{c_int, c_ulong, c_void};
 use kernel::prelude::*;
 
-use crate::shim::AppleMbox;
+use crate::shim::psd::{self, Service};
+use crate::shim::{AppleMbox, IoRegion};
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
 use crate::sleep::{SLEEP_F_COMMIT_RAISES, SLEEP_F_IDLE_OFF, SLEEP_F_PREPARE_DISABLE_AUTO};
 use crate::sleep::{
     SLEEP_F_BUSY_TOLERANT_LOWER, SLEEP_F_CLASSIC, SLEEP_F_COMMIT_SRAM, SLEEP_F_DUAL_ASC,
-    SLEEP_F_FABRIC_BRIDGE, SLEEP_F_STRICT_RAISE_POLL,
+    SLEEP_F_FABRIC_BRIDGE, SLEEP_F_PSD_POWER, SLEEP_F_STRICT_RAISE_POLL,
 };
 
 const MAX_PDS: usize = 8;
@@ -1278,6 +1279,10 @@ pub(crate) fn g16_hold_for_snapshot(dev: *mut bindings::device) -> Result {
 }
 
 pub(crate) fn sleep_power_lower(dev: *mut bindings::device, flags: u32) -> Result {
+    if (flags & SLEEP_F_PSD_POWER) != 0 {
+        // The stop at the commit turned the services off, and only the restart turns them on.
+        return Ok(());
+    }
     let (regmap, offset) = sleep_ps_regmap(dev)?;
     let mut val = 0u32;
     to_result(regmap_read(regmap, offset, &mut val))?;
@@ -1321,6 +1326,9 @@ pub(crate) fn sleep_power_lower(dev: *mut bindings::device, flags: u32) -> Resul
 }
 
 pub(crate) fn sleep_power_raise(dev: *mut bindings::device, saved: u32, flags: u32) -> Result {
+    if (flags & SLEEP_F_PSD_POWER) != 0 {
+        return psd::power_on(dev, Service::Sgx);
+    }
     let (regmap, offset) = sleep_ps_regmap(dev)?;
     let mut val = 0u32;
     to_result(regmap_read(regmap, offset, &mut val))?;
@@ -1547,7 +1555,14 @@ pub(crate) fn stage_a_supported(
     }
     // SAFETY: `dev` is a valid device pointer.
     let (gpu, pm_domain) = unsafe { ((*dev).of_node, (*dev).pm_domain) };
-    if gpu.is_null() || pm_domain.is_null() || !apple_sleep_resume_count_available() {
+    if gpu.is_null() || !apple_sleep_resume_count_available() {
+        return false;
+    }
+    if (flags & SLEEP_F_PSD_POWER) != 0 {
+        // The GPU runs, so probe has found its services.
+        return peers_valid(flags, &peers);
+    }
+    if pm_domain.is_null() {
         return false;
     }
 
@@ -1604,6 +1619,8 @@ struct SleepCommit {
     flags: u32,
     peer: [SleepPeer; 2],
     cpu: [*mut c_void; 2],
+    /// The registers of the power services, by their places in [`Service::OFF_ORDER`].
+    psd: [IoRegion; 3],
     ps: *mut c_void,
     bridge: *mut c_void,
     gating: *mut c_void,
@@ -1631,6 +1648,7 @@ impl SleepCommit {
             flags,
             peer,
             cpu: [core::ptr::null_mut(); 2],
+            psd: [const { IoRegion::NONE }; 3],
             ps: core::ptr::null_mut(),
             bridge: core::ptr::null_mut(),
             gating: core::ptr::null_mut(),
@@ -1663,6 +1681,14 @@ impl SleepCommit {
         } else {
             self.lower_ret
         }
+    }
+
+    /// The states of the power services for the log, one hex digit for each.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn psd_states(&self) -> u32 {
+        self.psd
+            .iter()
+            .fold(0, |all, regs| (all << 4) | psd::state(regs))
     }
 
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
@@ -1938,6 +1964,36 @@ fn sleep_commit_stop_sram(c: &mut SleepCommit) -> c_int {
     c.commit_error()
 }
 
+/// The stop of a GPU that power services feed.
+///
+/// The SoC goes down whatever comes of it, so no error keeps a later step from running. The sleep
+/// driver would turn the services off as well, but on again at the wake, and the coprocessors
+/// would run before SGX is prepared for them.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+fn sleep_commit_stop_services(c: &mut SleepCommit) -> c_int {
+    c.ran = true;
+    c.saved = c.psd_states();
+    for i in 0..c.count {
+        // Without power, the registers of a coprocessor do not answer.
+        if !psd::is_on(&c.psd[i], Service::OFF_ORDER[i]) {
+            c.idle_ret[i] = -(bindings::EHOSTDOWN as i32);
+            continue;
+        }
+        // SAFETY: `c.peer[i].rtk` and `c.cpu[i]` are live for `0..c.count`.
+        c.idle_ret[i] = unsafe {
+            bindings::apple_rtkit_sleep_idle_polled(c.peer[i].rtk, c.cpu[i], &mut c.idle_us[i])
+        };
+        c.stop_peer(i);
+    }
+    for regs in &c.psd {
+        if let Err(e) = psd::power_off_atomic(regs) {
+            c.lower_ret = e.to_errno();
+        }
+    }
+    c.lowered = c.psd_states();
+    c.commit_error()
+}
+
 /// Commit-time atomic coprocessor stop hook invoked by `apple-sleep` with IRQs disabled.
 ///
 /// # Safety
@@ -1950,6 +2006,9 @@ unsafe extern "C" fn sleep_commit_stop(data: *mut c_void) -> c_int {
     let c = unsafe { &mut *data.cast::<SleepCommit>() };
     if (c.flags & SLEEP_F_COMMIT_SRAM) != 0 {
         return sleep_commit_stop_sram(c);
+    }
+    if (c.flags & SLEEP_F_PSD_POWER) != 0 {
+        return sleep_commit_stop_services(c);
     }
     let raise = (c.flags & SLEEP_F_COMMIT_RAISES) != 0;
 
@@ -2172,14 +2231,22 @@ pub(crate) fn sleep_commit_prepare(
         let mut c = KBox::new(SleepCommit::new(dev, flags, peers), GFP_KERNEL)?;
         // SAFETY: `dev` was validated non-null by `stage_a_supported`.
         let of_node = unsafe { (*dev).of_node };
-        let (ps, mut req) = resolve_domains(of_node).map_err(|_| ENODEV)?;
-        let mut offset = 0u32;
-        if of_property_read_u32(ps.as_ptr(), c"reg", &mut offset) == 0 && !ps.parent().is_null() {
-            c.ps = sleep_map_res(ps.parent(), None, u64::from(offset), 4);
-        }
-        drop(ps);
-        if c.ps.is_null() {
-            return Err(ENODEV);
+        let mut req = None;
+        if (flags & SLEEP_F_PSD_POWER) != 0 {
+            for (regs, service) in c.psd.iter_mut().zip(Service::OFF_ORDER) {
+                *regs = psd::map(dev, service)?;
+            }
+        } else {
+            let (ps, entry) = resolve_domains(of_node).map_err(|_| ENODEV)?;
+            let mut offset = 0u32;
+            if of_property_read_u32(ps.as_ptr(), c"reg", &mut offset) == 0 && !ps.parent().is_null()
+            {
+                c.ps = sleep_map_res(ps.parent(), None, u64::from(offset), 4);
+            }
+            if c.ps.is_null() {
+                return Err(ENODEV);
+            }
+            req = entry;
         }
 
         if (flags & SLEEP_F_CLASSIC) == 0 {
@@ -2568,6 +2635,37 @@ mod tests {
         assert!(!topology_supported(true, false, 0, 1));
         assert!(!topology_supported(false, true, 2, 2));
         assert!(!topology_supported(false, true, 1, -(bindings::ENOENT as i32)));
+    }
+
+    /// The stop of a GPU whose services are off: it says so, and touches neither the coprocessors,
+    /// whose registers would not answer, nor the services.
+    #[test]
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn aurora_sleep_services_off_test() {
+        let peer = SleepPeer {
+            rtk: core::ptr::null_mut(),
+            mbox: core::ptr::null_mut(),
+        };
+        let mut c = SleepCommit::new(core::ptr::null_mut(), SLEEP_F_PSD_POWER, [peer; 2]);
+        let mut regs = [[0u32; 0x30]; 3];
+
+        c.count = 2;
+        for (window, regs) in c.psd.iter_mut().zip(&mut regs) {
+            regs[psd::STATE / 4] = 6;
+            window.base = regs.as_mut_ptr().cast();
+        }
+        // SAFETY: `c` is a live commit record that only this test uses.
+        let ret = unsafe { sleep_commit_stop((&raw mut c).cast()) };
+        // These are no mappings for `c` to undo.
+        for window in &mut c.psd {
+            window.base = core::ptr::null_mut();
+        }
+
+        assert_eq!(ret, -(bindings::EHOSTDOWN as i32));
+        assert!(c.ran);
+        assert_eq!((c.idle_ret, c.lower_ret), ([ret; 2], 0));
+        assert_eq!((c.saved, c.lowered), (0x666, 0x666));
+        assert!(regs.iter().all(|regs| regs[psd::REQUEST / 4] == 0));
     }
 
     #[test]

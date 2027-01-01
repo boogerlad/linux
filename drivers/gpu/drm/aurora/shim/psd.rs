@@ -14,14 +14,18 @@ use kernel::prelude::*;
 use super::IoRegion;
 
 /// The state the service is in. Reading it clears the acknowledgment.
-const STATE: usize = 0x80;
+pub(super) const STATE: usize = 0x80;
 const STATE_MASK: u32 = 0x7;
 /// The state it is asked for.
-const REQUEST: usize = 0x90;
+pub(super) const REQUEST: usize = 0x90;
 /// Whether it has carried out the last request.
 const ACK: usize = 0xbc;
 const ACK_DONE: u32 = 1 << 0;
 const REGS_SIZE: usize = 0xc0;
+
+/// The state without power, of every service.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+const OFF: u32 = 6;
 
 /// How long only the acknowledgment counts, and not the state alone.
 const ACK_ONLY_US: u32 = 5_000;
@@ -35,6 +39,10 @@ pub(crate) enum Service {
 }
 
 impl Service {
+    /// In the order they go off. The coprocessors have the same places in `sleep::STOP_ORDER`.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    pub(crate) const OFF_ORDER: [Self; 3] = [Self::Gfx, Self::Gfx1, Self::Sgx];
+
     /// The name of its registers in the GPU's node.
     const fn reg_name(self) -> &'static CStr {
         match self {
@@ -81,7 +89,8 @@ fn request(
     }
 }
 
-fn map(dev: *mut bindings::device, service: Service) -> Result<IoRegion> {
+/// Maps the registers of a power service of the GPU `dev`.
+pub(crate) fn map(dev: *mut bindings::device, service: Service) -> Result<IoRegion> {
     if dev.is_null() {
         return Err(EINVAL);
     }
@@ -127,6 +136,35 @@ pub(crate) fn power_on(dev: *mut bindings::device, service: Service) -> Result {
             service.on()
         );
     })
+}
+
+/// The state of the service whose registers [`map`] mapped.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+pub(crate) fn state(regs: &IoRegion) -> u32 {
+    readl(regs, STATE) & STATE_MASK
+}
+
+/// Whether the service is on, so that the registers of what it feeds answer.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+pub(crate) fn is_on(regs: &IoRegion, service: Service) -> bool {
+    state(regs) == service.on()
+}
+
+/// Turns a power service of the GPU off at the commit of a deep sleep. Busy-waits.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+pub(crate) fn power_off_atomic(regs: &IoRegion) -> Result {
+    const PAUSE_US: u32 = 10;
+
+    request(
+        OFF,
+        |reg| readl(regs, reg),
+        |reg, val| writel(regs, reg, val),
+        || {
+            // SAFETY: a short busy-wait, which every context allows.
+            unsafe { bindings::udelay(PAUSE_US as c_ulong) };
+            PAUSE_US
+        },
+    )
 }
 
 #[kernel::macros::kunit_tests(aurora_psd)]
@@ -225,5 +263,11 @@ mod tests {
             assert_eq!(service.reg_name(), name);
             assert_eq!(service.on(), on);
         }
+        // SGX comes on first and goes off last.
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        assert_eq!(
+            Service::OFF_ORDER,
+            [Service::Gfx, Service::Gfx1, Service::Sgx]
+        );
     }
 }

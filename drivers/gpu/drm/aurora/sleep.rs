@@ -23,6 +23,8 @@ pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
 pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
 pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
 pub(crate) const SLEEP_F_PREPARE_DISABLE_AUTO: u32 = 1 << 6;
+// Power services feed this GPU. It has no power domain.
+pub(crate) const SLEEP_F_PSD_POWER: u32 = 1 << 7;
 pub(crate) const SLEEP_F_COMMIT_SRAM: u32 = 1 << 8;
 // Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
 pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
@@ -47,6 +49,8 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
         }
         if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
             flags |= SLEEP_F_FABRIC_BRIDGE;
+        } else if spec.has_flag(CHIP_F_PSD_POWER) {
+            flags |= SLEEP_F_PSD_POWER;
         } else if spec.is_m5_family() {
             flags |= SLEEP_F_COMMIT_RAISES;
         }
@@ -155,7 +159,10 @@ pub(crate) const STOP_ORDER: [Asc; 2] = [Asc::Gfx, Asc::Gfx1];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WakeStep {
+    /// Power for the GPU. Where services feed it, for SGX alone.
     Raise,
+    /// What the firmware needs from SGX, and then power for the coprocessors' services.
+    RaiseAscs,
     Bridge,
     Auto,
     Pmp,
@@ -169,16 +176,24 @@ pub(crate) enum WakeStep {
 pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
     use WakeStep::*;
     let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+    let services = spec.has_flag(CHIP_F_PSD_POWER);
     let dual = spec.has_flag(CHIP_F_DUAL_ASC);
     let power_on_done = !spec.is_sksm_v26b123();
 
     run(Raise)?;
+    if services {
+        run(RaiseAscs)?;
+    }
     if bridge {
         run(Bridge)?;
     }
-    run(Auto)?;
-    run(Pmp)?;
-    run(Gating)?;
+    // Services have neither automatic PM nor a PMP entry, and the gating control of a GPU on them
+    // is left alone at the first start, too.
+    if !services {
+        run(Auto)?;
+        run(Pmp)?;
+        run(Gating)?;
+    }
     if bridge {
         run(Rings)?;
     }

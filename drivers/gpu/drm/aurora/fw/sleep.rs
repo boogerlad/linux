@@ -513,6 +513,15 @@ impl Firmware {
         }
         // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
+        if self.spec.has_flag(CHIP_F_PSD_POWER) {
+            /* These CPUs run as soon as they have power again, and their mailboxes have no receive
+             * enable. Stop the mailboxes, so that the first message waits in the FIFO until the
+             * restart is ready for it. */
+            for role in crate::sleep::STOP_ORDER {
+                // SAFETY: both RTKit handles are pinned from probe.
+                unsafe { bindings::apple_rtkit_mailbox_off(self.sleep_peer(role).rtk) };
+            }
+        }
         self.stage_a_reclaim_quarantine();
         self.clear_idle_fl_slots();
         self.clear_j813_last_fragment();
@@ -543,6 +552,7 @@ impl Firmware {
         crate::sleep::wake_sksm(self.spec, |step| {
             match step {
                 WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
+                WakeStep::RaiseAscs => self.sksm_preboot_hw_setup()?,
                 WakeStep::Bridge => {
                     self.sksm_preboot_hw_setup()?;
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
