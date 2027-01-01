@@ -1434,8 +1434,8 @@ impl Firmware {
                 self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
                 shim::dsb_sy();
             }
-            shim::psd_set(self.raw_dev, c"psd-gfx1-asc", 2)?;
-            shim::psd_set(self.raw_dev, c"psd-gfx-asc", 2)?;
+            shim::psd::power_on(self.raw_dev, shim::psd::Service::Gfx1)?;
+            shim::psd::power_on(self.raw_dev, shim::psd::Service::Gfx)?;
         } else if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
             self.t8142_power_on_gfx();
             if self.spec.has_flag(CHIP_F_M5_FW_PREP)

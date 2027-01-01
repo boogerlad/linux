@@ -2,7 +2,7 @@
 
 //! Pure-Rust replacements for the core `shim.c` FFI helpers: architectural timer
 //! reads, coarse monotonic time, preemption/fatal-signal polling, mailbox and
-//! RTKit helpers, PSD power-state transitions, native display handoff linking,
+//! RTKit helpers, native display handoff linking,
 //! module retention, crash-log devcoredumps, ratelimited render-target warnings,
 //! devres-managed sysfs attributes, `dma_resv_trylock`, and the
 //! `classic_vertex_clustering` module parameter.
@@ -151,72 +151,6 @@ pub(crate) fn mbox_stop_cpu(mbox: *mut AppleMbox) -> bool {
         let _ = mbox;
         false
     }
-}
-
-struct IomemGuard(*mut c_void);
-
-impl Drop for IomemGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `ioremap` or `ioremap_np`.
-        unsafe { bindings::iounmap(self.0) };
-    }
-}
-
-pub(crate) fn psd_set(dev: *mut bindings::device, name: &CStr, target: u32) -> Result {
-    if dev.is_null() {
-        return Err(EINVAL);
-    }
-    // SAFETY: `dev` is embedded in a `platform_device` (checked by caller's probe contract).
-    let pdev = unsafe { kernel::container_of!(dev, bindings::platform_device, dev) };
-    // SAFETY: `pdev` is a valid `platform_device` and `name` is NUL-terminated.
-    let res = unsafe {
-        bindings::platform_get_resource_byname(pdev, bindings::IORESOURCE_MEM, name.as_char_ptr())
-    };
-    if res.is_null() {
-        return Err(ENODEV);
-    }
-    // SAFETY: `res` is a valid `struct resource` returned by `platform_get_resource_byname`.
-    let size = unsafe { bindings::resource_size(res) } as usize;
-    if size < 0xc0 {
-        return Err(ENODEV);
-    }
-    // SAFETY: `res` is valid; mapping `[res->start, res->start + size)` as MMIO.
-    let base = unsafe {
-        let start = (*res).start;
-        if ((*res).flags & (bindings::IORESOURCE_MEM_NONPOSTED as c_ulong)) != 0 {
-            bindings::ioremap_np(start, size)
-        } else {
-            bindings::ioremap(start, size)
-        }
-    };
-    if base.is_null() {
-        return Err(ENOMEM);
-    }
-    let _guard = IomemGuard(base);
-
-    // SAFETY: `size >= 0xc0`, so offsets `0x80`, `0x90`, and `0xbc` are 4-byte aligned in bounds.
-    unsafe {
-        if (bindings::readl(base.cast::<u8>().add(0x80).cast::<c_void>()) & 7) == target {
-            return Ok(());
-        }
-        bindings::writel(target, base.cast::<u8>().add(0x90).cast::<c_void>());
-        // Reading +0x80 clears +0xbc ack; poll ack first, then sample state.
-        for i in 0..1000u32 {
-            let ack = bindings::readl(base.cast::<u8>().add(0xbc).cast::<c_void>()) & 1;
-            if ack != 0 || i >= 5 {
-                if (bindings::readl(base.cast::<u8>().add(0x80).cast::<c_void>()) & 7) == target {
-                    return Ok(());
-                }
-            }
-            usleep_range_state(1000, 1200, bindings::TASK_UNINTERRUPTIBLE);
-        }
-    }
-
-    // SAFETY: `dev` is a live `struct device`.
-    let kdev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
-    let name_bstr = kernel::str::BStr::from_bytes(name.to_bytes());
-    kernel::dev_err!(kdev, "Aurora GPU: PSD {} -> {} timed out\n", name_bstr, target);
-    Err(ETIMEDOUT)
 }
 
 #[cfg(CONFIG_APPLE_RTKIT)]

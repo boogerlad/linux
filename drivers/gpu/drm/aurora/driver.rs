@@ -666,7 +666,7 @@ impl platform::Driver for AuroraPlatformDriver {
                  * before reading the SGX ID registers. */
                 crate::shim::mbox_check_lifecycle(raw_dev, 0)?;
                 crate::shim::mbox_check_lifecycle(raw_dev, 1)?;
-                crate::shim::psd_set(raw_dev, c"psd-sgx", 0)?;
+                crate::shim::psd::power_on(raw_dev, crate::shim::psd::Service::Sgx)?;
             }
 
             let mask = if spec.uat_oas_bits <= 40 {
