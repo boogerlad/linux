@@ -577,6 +577,10 @@ static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp);
 
 static struct device *dcp_s2r_find_dart(struct device_node *np);
 static int dcp_t8152_wait_audio_dma_idle(struct apple_dcp *dcp);
+static bool dcp_t8152_s2r_sleep(const struct apple_dcp *dcp);
+static void dcp_t8152_link_queue(struct apple_dcp *dcp);
+static void dcp_t8152_link_stop(struct apple_dcp *dcp);
+static void dcp_t8152_relinking_crtc(struct apple_dcp *dcp, bool on);
 
 /*
  * A device-tree layout's DART streams: the ones its DARTs have enabled at probe, with the
@@ -4973,6 +4977,27 @@ out:
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
+/* The rest of an unplug, once the connector shows it. */
+static void dcp_display_gone(struct apple_connector *con)
+{
+	struct platform_device *pdev = READ_ONCE(con->dcp);
+
+	if (pdev) {
+		struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+		WRITE_ONCE(dcp->ext_backlight, false);
+		/* Nothing else reports an HDMI unplug to the firmware metadata. */
+		if (dcp_sink_metadata(dcp))
+			dcp_desktop_metadata_new_sink(dcp);
+		dcp_fabric_pmp_idle(dcp);
+	}
+	/* May run with DRM modeset locks held; defer property/cache cleanup. */
+	WRITE_ONCE(con->edid_invalidation_pending, true);
+	schedule_work(&con->hotplug_wq);
+	/* Drop the display's backlight, outside the caller's locks. */
+	schedule_work(&con->bl_sync_wq);
+}
+
 void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
@@ -4984,10 +5009,6 @@ void disconnected_hpd_event(struct apple_connector *con)
 	if (pdev) {
 		struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-		WRITE_ONCE(dcp->ext_backlight, false);
-		/* Nothing else reports an HDMI unplug to the firmware metadata. */
-		if (dcp_sink_metadata(dcp))
-			dcp_desktop_metadata_new_sink(dcp);
 		/*
 		 * Userspace can disable the CRTC from the hotplug notification
 		 * below before the firmware finishes tearing down the link and
@@ -4999,14 +5020,7 @@ void disconnected_hpd_event(struct apple_connector *con)
 	} else {
 		WRITE_ONCE(con->connected, false);
 	}
-
-	/* May run with DRM modeset locks held; defer property/cache cleanup. */
-	if (pdev)
-		dcp_fabric_pmp_idle(platform_get_drvdata(pdev));
-	WRITE_ONCE(con->edid_invalidation_pending, true);
-	schedule_work(&con->hotplug_wq);
-	/* Drop the display's backlight, outside the caller's locks. */
-	schedule_work(&con->bl_sync_wq);
+	dcp_display_gone(con);
 }
 
 /*
@@ -7482,15 +7496,17 @@ int dcp_poweron(struct platform_device *pdev)
 	unsigned long remaining;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_poweron, pdev);
 	/* A new link: DCP opens a new HDCP session once it is up. */
 	dcp_hdcp_link_changed(dcp);
 	dcp_hdmi_set_crtc(dcp, true);
 
 	/*
-	 * Powered later: on T6040 S2R once the link is back
-	 * (dcp_ext_link_down()), after a resume from disk by the
-	 * firmware restart (dcp_hib_recommit()).
+	 * Powered later: on T6040 and T8152 S2R once the link is back
+	 * (dcp_ext_link_down(), dcp_t8152_s2r_suspend()), after a resume from
+	 * disk by the firmware restart (dcp_hib_recommit()).
 	 */
+	dcp_t8152_relinking_crtc(dcp, true);
 	if (READ_ONCE(dcp->ext_relinking) || dcp_hib_gated(dcp))
 		return 0;
 
@@ -7684,12 +7700,22 @@ int dcp_poweron(struct platform_device *pdev)
 }
 
 /*
+ * T8152: this pipe went off for a sleep, and its display's first mode set since is still to
+ * come (dcp_t8152_link_queue()).
+ */
+bool dcp_pipe_slept(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->ext272_pipe_off) && dcp_t8152_s2r_sleep(dcp);
+}
+
+/*
  * A desktop 26.x external pipe that the firmware powered off with its display: an unplug, or
  * the link released for a sleep. A mode set alone leaves it off ("Modeset done, but pipe not
  * enabled") and the firmware swallows every swap after it. The mode is valid from then on,
  * so the flush that would power the pipe on for the first swap (dcp_flush()) leaves it too.
  * A mode set on a CRTC that stayed active, as the hotplug worker's when the display is back
- * before the compositor has flipped once, powers such a pipe on first.
+ * before the compositor has flipped once, powers such a pipe on first. So does a T8152's after
+ * a sleep (dcp_pipe_slept()).
  */
 bool dcp_external_pipe_off(struct platform_device *pdev)
 {
@@ -7699,6 +7725,8 @@ bool dcp_external_pipe_off(struct platform_device *pdev)
 		return false;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		return dcp->desktop->ext_pipe_off;
+	if (dcp_pipe_slept(dcp))
+		return true;
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->desktop_external && READ_ONCE(dcp->ext272_pipe_off);
 }
@@ -7799,6 +7827,9 @@ static bool dcp_typec_fw_unplug_wait(struct apple_dcp *dcp)
 	/* Only firmware with the IOMFB queue acts on it (_dcp_poweroff()). */
 	if (!iomfb_uses_queue(dcp))
 		return false;
+	/* It has not had the display since the sleep, and reports no unplug of it. */
+	if (dcp_pipe_slept(dcp))
+		return false;
 	return wait_event_timeout(dcp->typec_fw_wq,
 				  dcp_typec_fw_display(dcp) != DCP_TYPEC_FW_SESSION,
 				  msecs_to_jiffies(DCP_TYPEC_FW_UNPLUG_MS)) > 0;
@@ -7888,10 +7919,11 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	dcp_hdmi_set_crtc(dcp, false);
 
 	/*
-	 * Nothing to power off: on T6040 S2R this pipe is off until its link
-	 * work is through, after a resume from disk there is no firmware
-	 * session yet.
+	 * Nothing to power off: on T6040 and T8152 S2R this pipe is off until
+	 * its link work is through, after a resume from disk there is no
+	 * firmware session yet.
 	 */
+	dcp_t8152_relinking_crtc(dcp, false);
 	if (READ_ONCE(dcp->ext_relinking) || dcp_hib_gated(dcp))
 		return false;
 
@@ -10381,6 +10413,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 
 	if (!dcp)
 		return;
+	/* Before any return below, and before what its connect may queue is stopped. */
+	dcp_t8152_link_stop(dcp);
 	/* Before any return below: late firmware hotplugs hold no HDMI unplug for its connector. */
 	dcp_hdmi_unbind(dcp);
 	dcp_hdmi_connect_retry_stop(dcp);
@@ -13974,6 +14008,7 @@ int dcp_s2r_ext_disconnect(struct apple_dcp *dcp)
 	bool prev_crtc_off = false;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_disconnect, dcp);
 	if (dcp_is_retained_external(dcp))
 		return dcp_external_disconnect(dcp, false);
 
@@ -16175,6 +16210,11 @@ static void dcp_s2r_dark_finish(struct apple_dcp *dcp)
 	if (!dcp->s2r_dark_held || pm_dark_wake() || IS_ERR_OR_NULL(dcp->rtk))
 		return;
 	dcp->s2r_dark_held = false;
+	/* T8152: its firmware started in the dark wake. Only the link is missing. */
+	if (dcp_t8152_s2r_sleep(dcp)) {
+		dcp_t8152_link_queue(dcp);
+		return;
+	}
 	dcp->s2r_stopped = false;
 	dcp_s2r_find_darts(dcp);
 	ret = dcp_s2r_ext_start(dcp, true);
@@ -17741,9 +17781,18 @@ static int dcp_t8152_commit_register(struct apple_dcp *dcp)
 	return 0;
 }
 
+/*
+ * A link needs 0.2 s (a USB-C monitor) to 7 s (a TV in standby) until its picture is back, and
+ * nothing else in the resume needs it. So the resume only starts the firmware, and the link
+ * work sets the link up beside it (dcp_ext_link_work()). Meanwhile DRM finds the display
+ * connected and its CRTC on, but power, mode and flips leave the firmware alone
+ * (ext_relinking), until the plug that ends this has the mode set (dcp_ext_plug_done()).
+ */
 static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 {
 	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
+	struct apple_connector *con;
+	unsigned int port;
 	ktime_t settle;
 	int ret;
 
@@ -17753,30 +17802,43 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 		return -EBUSY;
 
 	dcp_hdcp_quiesce(dcp);
-	dcp_disable_typec_work(dcp, false);
-	dcp_s2r_hdmi_irq_disable(dcp);
+	dcp->s2r_dark_held = false;
+	/* The last wake's link may still wait for its plug. It goes down again. */
+	cancel_delayed_work_sync(&dcp->ext_plug_wq);
+	WRITE_ONCE(dcp->ext_plug_wait, false);
+	/* After a dark wake it is down already, and these are off: dcp_t8152_s2r_resume(). */
+	if (!dcp->t8152_link_down) {
+		dcp->t8152_link_down = true;
+		dcp_disable_typec_work(dcp, false);
+		dcp_s2r_hdmi_irq_disable(dcp);
+	}
 
 	if (!fixed_hdmi) {
 		s64 release_ms[2];
 
 		ret = dcp_fabric_sleep_release(dcp, release_ms);
 		if (ret < 0) {
-			dcp_enable_typec_work(dcp);
-			dcp_s2r_hdmi_irq_enable(dcp);
+			dcp_t8152_link_queue(dcp);
 			return ret;
 		}
 	}
 
 	settle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);
+	/* This also waits for a plug that is being handled, and that ends the relinking. */
 	dcp_s2r_ext_dptx_settle(dcp, settle, "before the withdrawal");
+	con = READ_ONCE(dcp->connector);
+	WRITE_ONCE(dcp->ext_relinking,
+		   con && READ_ONCE(con->connected) && !dcp_is_usb4_output(dcp));
 	ret = dcp_s2r_ext_disconnect(dcp);
 	if (ret) {
-		dcp_enable_typec_work(dcp);
-		if (fixed_hdmi)
-			dcp_fabric_hdmi_converter_idle(dcp);
-		else
+		/* What became of the link isn't known: its connect releases it once more first. */
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++)
+				dcp->dptxport[port].release_timed_out =
+					dcp->dptxport[port].connected;
+		if (!fixed_hdmi)
 			dcp_fabric_sleep_done(dcp);
-		dcp_s2r_hdmi_irq_enable(dcp);
+		dcp_t8152_link_queue(dcp);
 		return ret;
 	}
 	dcp_s2r_ext_dptx_settle(dcp, settle, "after the withdrawal");
@@ -17785,17 +17847,9 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
 	iomfb_pause_presentation(dcp, true);
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
-		iomfb_pause_presentation(dcp, false);
-		dcp_enable_typec_work(dcp);
-		if (fixed_hdmi) {
-			dcp_fixed_hdmi_reconnect(dcp, false);
-			dcp_fabric_hdmi_converter_idle(dcp);
-		} else {
-			dcp_fabric_sleep_done(dcp);
-		}
-		dcp_s2r_hdmi_irq_enable(dcp);
 		dev_err(dcp->dev, "T8152 S2R: display updates still pending, refusing sleep\n");
-		return -EBUSY;
+		ret = -EBUSY;
+		goto err_unwind_running;
 	}
 
 	dcp_s2r_ext_quiesce_endpoints(dcp);
@@ -17847,19 +17901,23 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 	return 0;
 
 err_unwind_running:
+	/* The PM core calls no resume after this. */
 	if (fixed_hdmi)
 		dcp_typec_route_unpark(dcp);
 	else
 		dcp_fabric_sleep_done(dcp);
 	iomfb_pause_presentation(dcp, false);
-	dcp_enable_typec_work(dcp);
-	if (fixed_hdmi) {
-		dcp_fixed_hdmi_reconnect(dcp, false);
-		dcp_fabric_hdmi_converter_idle(dcp);
-	}
-	dcp_s2r_hdmi_irq_enable(dcp);
+	dcp_t8152_link_queue(dcp);
 	return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
 }
+
+/*
+ * The longest an external display's link work waits for the firmware to report the display
+ * plugged after the restart. On the J616s that came 1.0 s after the link request for a Type-C
+ * display and 6.1 s after it for a TV behind the HDMI port's converter (6.9 s at boot,
+ * and on the J873g after every sleep).
+ */
+#define DCP_S2R_PLUG_MS		10000
 
 /*
  * The suspend switched the HDMI converter off, and a sleep can be refused right after it. Off
@@ -17875,6 +17933,137 @@ static void dcp_t8152_converter_wait(struct apple_dcp *dcp)
 
 	if (left > 0)
 		fsleep(left);
+}
+
+/*
+ * After a sleep, or one that was refused: the link is set up by the link work. Its CRTC went
+ * off for the sleep, so whoever sets a mode next has to power the pipe on first
+ * (dcp_external_pipe_off()).
+ */
+static void dcp_t8152_link_queue(struct apple_dcp *dcp)
+{
+	dcp_mode_invalidate(&dcp->mode_state);
+	WRITE_ONCE(dcp->ext272_pipe_off, true);
+	queue_work(system_dfl_wq, &dcp->ext_link_work);
+}
+
+/*
+ * dcp_ext_link_work() for what dcp_t8152_s2r_suspend() released. The processor's resume queued
+ * it, so the PHYs, power domains and pins it uses are up: they resume before the processor.
+ */
+static void dcp_t8152_link_up(struct apple_dcp *dcp)
+{
+	bool attached;
+
+	if (!dcp->t8152_link_down)
+		return;
+	/* Crashed since: nothing answers the link's calls any more. */
+	if (READ_ONCE(dcp->crashed)) {
+		WRITE_ONCE(dcp->ext_relinking, false);
+		return;
+	}
+	dcp->t8152_link_down = false;
+
+	/* A link that the suspend failed to release still has its converter on. */
+	if (dcp->fixed_phy && dcp->hdmi_hpd && !READ_ONCE(dcp->dptxport[0].connected)) {
+		/* After a refused sleep as well: its converter has been off. */
+		dcp_t8152_converter_wait(dcp);
+		dcp_fabric_hdmi_reinit(dcp, "after the sleep");
+	}
+
+	/* Before the link is requested, so that the plug can't come first. */
+	WRITE_ONCE(dcp->ext_plug_wait, READ_ONCE(dcp->ext_relinking));
+	dcp_enable_typec_work(dcp);
+	if (dcp_is_typec_output(dcp)) {
+		/* The Type-C work enabled above requests a tunnel's link, after the thaw. */
+		attached = READ_ONCE(dcp->typec_cable_connected) && !dcp_is_usb4_output(dcp);
+		if (attached)
+			dcp_dptx_connect_attached(dcp, 0);
+	} else {
+		/* Its link is requested, or that failed and is tried again. */
+		dcp_fixed_hdmi_reconnect(dcp, false);
+		attached = READ_ONCE(dcp->dptxport[0].connected) ||
+			   (!READ_ONCE(dcp->hdmi_yielded) && dcp_hdmi_port_attached(dcp));
+	}
+	dcp_fabric_hdmi_converter_idle(dcp);
+	dcp_s2r_hdmi_irq_enable(dcp);
+
+	if (!attached)
+		dcp_ext_plug_done(dcp, false);
+	else if (READ_ONCE(dcp->ext_plug_wait))
+		mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq,
+				 msecs_to_jiffies(DCP_S2R_PLUG_MS));
+}
+
+/*
+ * The CRTC goes on or off while its display is on its way back. The pipe stays off until then,
+ * so dcp_poweron() and dcp_crtc_poweroff() do nothing. But the plug sets the mode of a Type-C
+ * display only if its CRTC is on (dcp_hotplug()). And a display that was reported gone meanwhile
+ * is not on its way any more: the power-off releases its link then as after any unplug, or the
+ * next display would not get one.
+ */
+static void dcp_t8152_relinking_crtc(struct apple_dcp *dcp, bool on)
+{
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+
+	if (!dcp_t8152_s2r_sleep(dcp) || !READ_ONCE(dcp->ext_relinking))
+		return;
+	if (on) {
+		WRITE_ONCE(dcp->typec_crtc_off, false);
+	} else if (!con || !READ_ONCE(con->connected)) {
+		WRITE_ONCE(dcp->ext_plug_wait, false);
+		WRITE_ONCE(dcp->ext_relinking, false);
+	} else if (dcp_is_typec_output(dcp)) {
+		dcp_typec_crtc_turned_off(dcp);
+	}
+}
+
+/*
+ * The plug did not come in time. What the firmware has not plugged in must not stay connected for
+ * DRM: its mode sets count as done, but show nothing, and the frames after them are lost. So the
+ * display counts as unplugged until its plug. That may still come, as the link stays requested.
+ * False: this is not decided here. An HDMI display's unplug is held, and that has a time of its
+ * own (dcp_hdmi_link_lost()).
+ *
+ * The plug may also come right now. It ends the wait before it takes the lock to connect the
+ * display (dcpep_cb_hotplug()). So either the wait is over here, or that plug finds the display
+ * gone and connects it again.
+ */
+static bool dcp_t8152_plug_overdue(struct apple_dcp *dcp)
+{
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+
+	if (!dcp_t8152_s2r_sleep(dcp) || !con)
+		return false;
+	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock) {
+		if (dcp->mode_state.unplug_held)
+			return false;
+		if (!xchg(&dcp->ext_plug_wait, false))
+			return true;
+		WRITE_ONCE(dcp->ext_relinking, false);
+		dcp_mode_disconnect_locked(&dcp->mode_state, &con->connected);
+	}
+	dev_info(dcp->dev, "display not reported back after the sleep, taken for unplugged\n");
+	dcp_display_gone(con);
+	return true;
+}
+
+/* A link still being set up after the last wake is finished first. */
+static void dcp_t8152_link_settle(struct apple_dcp *dcp)
+{
+	if (dcp_t8152_s2r_sleep(dcp))
+		flush_work(&dcp->ext_link_work);
+}
+
+/* At the unbind, which takes away what the link work and the plug's timeout use. */
+static void dcp_t8152_link_stop(struct apple_dcp *dcp)
+{
+	if (!dcp_t8152_s2r_sleep(dcp))
+		return;
+	flush_work(&dcp->ext_link_work);
+	cancel_delayed_work_sync(&dcp->ext_plug_wq);
+	WRITE_ONCE(dcp->ext_plug_wait, false);
+	WRITE_ONCE(dcp->ext_relinking, false);
 }
 
 static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
@@ -17914,8 +18103,12 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 			dcp_s2r_dart_power_dark(dcp->s2r_dcp_dart, true);
 		dcp_s2r_put_darts(dcp);
 		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->ext_relinking, false);
 		if (!fixed_hdmi)
 			dcp_fabric_sleep_done(dcp);
+		/* Without its firmware the display counts as unplugged (dcp_hotplug()). */
+		if (dcp->connector)
+			dcp_queue_hotplug(dcp->connector);
 		dev_warn(dcp->dev, "T8152 S2R: firmware not back (%d); display stays off until reboot\n",
 			 ret);
 		return 0;
@@ -17928,17 +18121,14 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 		dcp->dptxport[1].connected = false;
 	}
 	iomfb_pause_presentation(dcp, false);
-	dcp_enable_typec_work(dcp);
-	if (fixed_hdmi) {
-		/* After a refused sleep as well: its converter has been off. */
-		dcp_t8152_converter_wait(dcp);
-		dcp_fabric_hdmi_reinit(dcp, stopped ? "after deep sleep" : "after a refused sleep");
-		dcp_fixed_hdmi_reconnect(dcp, false);
-		dcp_fabric_hdmi_converter_idle(dcp);
-		dcp_s2r_hdmi_irq_enable(dcp);
-	} else {
+	if (!fixed_hdmi)
 		dcp_fabric_sleep_done(dcp);
-	}
+	/* A dark wake sleeps again at once. The link waits: dcp_s2r_dark_finish() if it doesn't. */
+	dcp->s2r_dark_held = pm_dark_wake();
+	if (dcp->s2r_dark_held)
+		dev_info(dcp->dev, "dark wake: output stays off\n");
+	else
+		dcp_t8152_link_queue(dcp);
 	return 0;
 }
 
@@ -17949,6 +18139,7 @@ static int dcp_platform_suspend(struct device *dev)
 	int stop;
 
 	dcp->sleep_fw_runs = false;
+	dcp_t8152_link_settle(dcp);
 	dcp_hdmi_connect_retry_cancel_sync(dcp);
 	/*
 	 * The display subsystem's suspend already stopped this DCP and lowered its power words:
@@ -17990,7 +18181,7 @@ static int dcp_platform_suspend(struct device *dev)
 		 * The firmware starts afresh after the sleep. With an HDMI converter
 		 * that ran on, a TV that uses an FRL link had no signal then (J873g):
 		 * no new link was started. Off now, with the display released, the
-		 * converter boots for the connect in dcp_t8152_s2r_resume(), which
+		 * converter boots for the connect in dcp_t8152_link_up(), which
 		 * powers it up.
 		 */
 		if (dcp->commit_stop_armed) {
@@ -18590,13 +18781,6 @@ restore:
 
 	return 0;
 }
-
-/*
- * The longest an external display's link work waits for the firmware to report the display
- * plugged after the restart. On the J616s that came 1.0 s after the link request for a Type-C
- * display and 6.1 s after it for a TV behind the HDMI port's converter (6.9 s at boot).
- */
-#define DCP_S2R_PLUG_MS		10000
 
 #ifdef CONFIG_HIBERNATION
 /*
@@ -19733,6 +19917,7 @@ static int dcp_platform_freeze_common(struct device *dev, bool keep_awake)
 	/* The T8132 power-down keeps a retained session that no image can carry. */
 	if (iomfb_is_m4(dcp))
 		return -EBUSY;
+	dcp_t8152_link_settle(dcp);
 	if (dcp_takeover_was_aborted(dcp))
 		return 0;
 	if (READ_ONCE(dcp->ext_dead)) {
@@ -22144,6 +22329,10 @@ static void dcp_ext_link_work(struct work_struct *work)
 	bool plug;
 	int ret;
 
+	if (dcp_t8152_s2r_sleep(dcp)) {
+		dcp_t8152_link_up(dcp);
+		return;
+	}
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
 		ret = iomfb_system_power_v26_6_desktop(dcp, true);
 		if (ret)
@@ -22204,7 +22393,8 @@ static void dcp_ext_plug_work(struct work_struct *work)
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     ext_plug_wq);
 
-	dcp_ext_plug_done(dcp, false);
+	if (!dcp_t8152_plug_overdue(dcp))
+		dcp_ext_plug_done(dcp, false);
 }
 
 enum dcp_t6041_step { DCP_S2R_FW_STOP, DCP_S2R_WORDS_DOWN, DCP_S2R_START };

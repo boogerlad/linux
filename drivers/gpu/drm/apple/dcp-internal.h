@@ -1145,22 +1145,27 @@ struct apple_dcp {
 	bool ext_dead;
 	/* T6041 S2R: this external DCP's firmware stop ran in a sleep of this boot */
 	bool t6041_ext_seen;
-	/* T6040 S2R: this external DCP's link set up again once its firmware is back */
+	/* T6040 S2R, T8152: the display link set up again once the firmware is back */
 	struct work_struct ext_link_work;
 	/*
-	 * T6040 S2R: an external display's link work is through once the firmware reports the
-	 * display plugged again; this bounds the wait for that.
+	 * T6040 S2R, T8152: an external display's link work is through once the firmware reports
+	 * the display plugged again; this bounds the wait for that.
 	 */
 	struct delayed_work ext_plug_wq;
-	/* T6040 S2R: the link work waits for the firmware's plug of the display. */
+	/* T6040 S2R, T8152: the link work waits for the firmware's plug of the display. */
 	bool ext_plug_wait;
 	/*
-	 * T6040 S2R: from this external DCP's stop until its link work is through, the DRM
-	 * entry points leave its firmware alone (see dcp_ext_link_down()).
+	 * T6040 S2R, T8152: from this external DCP's stop until its link work is through, the DRM
+	 * entry points leave its firmware alone (see dcp_ext_link_down(), dcp_t8152_s2r_suspend()).
 	 */
 	bool ext_relinking;
 	/* T6040 S2R: the fixed HDMI output's DP PHY was given back for the sleep. */
 	bool fixed_phy_off;
+	/*
+	 * T8152: a sleep's suspend released the link, and the link work has yet to set it up
+	 * again. The Type-C work and the HDMI HPD interrupt are off until then.
+	 */
+	bool t8152_link_down;
 	/*
 	 * A T6030 external processor in the main DRM device: the kernel starts
 	 * its firmware on first use, its modes come from the attached display.
@@ -1760,7 +1765,7 @@ struct apple_dcp {
 	 * suspend and resume.
 	 */
 	bool sleep_fw_runs;
-	/* DCPEXT kept down through a dark wake, see dcp_s2r_dark_finish(). */
+	/* DCPEXT, or a T8152's link, kept down through a dark wake: dcp_s2r_dark_finish(). */
 	bool s2r_dark_held;
 	bool s2r_pm_nb_registered;
 	struct notifier_block s2r_pm_nb;

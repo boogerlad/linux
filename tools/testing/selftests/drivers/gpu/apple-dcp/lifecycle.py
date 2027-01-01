@@ -1189,6 +1189,8 @@ static void av_service_disconnect(struct apple_dcp *d)
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec_output; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+/* A CRTC that changes while a T8152's link comes back after a sleep: see dcp_s2r_test.c. */
+static void dcp_t8152_relinking_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 /*
  * A present the firmware took and has not completed: its watchdog is kept
  * for a display that went (iomfb_present_lost()); the power-off of a live

@@ -4609,6 +4609,9 @@ static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
 {
 	unsigned long now = jiffies;
 
+	/* The first mode set after a sleep: the sink did not drop this link. */
+	if (dcp_pipe_slept(dcp))
+		return true;
 	if (dcp->hotplug_retrains &&
 	    time_after_eq(now, dcp->hotplug_retrain_since + DCP_HOTPLUG_RETRAIN_WINDOW))
 		dcp_hotplug_retrain_reset(dcp, "window over");
@@ -8381,11 +8384,12 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	}
 
 	/*
-	 * T6040 S2R: the external link is not back yet, and a mode set now
-	 * leaves the pipe off ("Modeset done, but pipe not enabled") and
-	 * fails.  dcp_poweron() and the flips leave the firmware alone until
-	 * then too; the hotplug worker sets the mode of the CRTC that is
-	 * still active once the link work is through (dcp_ext_plug_done()).
+	 * T6040, T8152 S2R: the external link is not back yet, and a mode set
+	 * now leaves the pipe off ("Modeset done, but pipe not enabled"), also
+	 * where it counts as done.  dcp_poweron() and the flips leave the
+	 * firmware alone until then too; the hotplug worker sets the mode of
+	 * the CRTC that is still active once the link work is through
+	 * (dcp_ext_plug_done()).
 	 */
 	if (READ_ONCE(dcp->ext_relinking))
 		return 0;
@@ -8528,6 +8532,7 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			    struct drm_atomic_commit *commit)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_crtc_atomic_modeset, crtc, commit);
 	return dcp_crtc_modeset(crtc, commit, false);
 }
 
@@ -8675,6 +8680,7 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	bool pipe_off = (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
 			 dcp->desktop->ext_pipe_off) ||
 			READ_ONCE(dcp->ext272_pipe_off);
+	bool slept = dcp_pipe_slept(dcp);
 
 	if (!pipe_off || dcp->main_display ||
 	    READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
@@ -8694,6 +8700,9 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
 	if (dcp_poweron(to_apple_crtc(crtc)->dcp))
 		return;
+	/* As apple_crtc_atomic_enable() does: the restarted firmware has no colours. */
+	if (slept)
+		cs->color_mgmt_changed = true;
 	dcp_crtc_atomic_modeset(crtc, commit);
 }
 
@@ -11040,7 +11049,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		return;
 	}
 
-	/* T6040 S2R: no swap until the external link work is through. */
+	/* T6040, T8152 S2R: no swap until the external link work is through. */
 	if (READ_ONCE(dcp->ext_relinking)) {
 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
 		iomfb_overlay_skipped_h17p(dcp, overlay_seq, overlay_off);

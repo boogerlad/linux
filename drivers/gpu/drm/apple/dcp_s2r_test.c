@@ -76,15 +76,31 @@ struct dcp_s2r_test_ctx {
 	int hdmi_lines[DCP_S2R_TEST_HDMI_LINES];
 	ktime_t hdmi_converter_down;
 	s64 hdmi_converter_off_us;
+	unsigned int hdmi_setups;
 	unsigned int hdmi_connects;
 	unsigned int hdmi_cold_connects;
 	struct device *dark_fails;
 	int register_ret;
+	int disconnect_ret;
 	bool dcp_dark;
 	bool disp_dark;
 	bool quiesced;
 	bool registered;
 	bool slept;
+	/* T8152: DRM's side of the display, its link work, and the USB-C port it may be on */
+	struct kunit *test;
+	struct apple_connector con;
+	struct apple_connector idle_con;
+	unsigned int hotplugs;
+	unsigned int links;
+	struct completion link_go;
+	struct delayed_work link_release;
+	bool plug_at_connect;
+	struct apple_dcp_typec_port port;
+	struct apple_dcp_typec_route route;
+	unsigned int typec_connects;
+	unsigned int powerons;
+	unsigned int poweroffs;
 };
 
 static struct dcp_s2r_test_ctx *dcp_s2r_test_current(struct kunit **out_test)
@@ -2480,6 +2496,9 @@ static int dcp_s2r_test_line_set(struct gpio_chip *gc, unsigned int line, int va
 		else
 			ctx->hdmi_converter_down = ktime_get();
 	}
+	/* Only who sets the output up sets this one. */
+	if (line == DCP_S2R_TEST_HDMI_5V)
+		ctx->hdmi_setups++;
 	ctx->hdmi_lines[line] = value;
 	return 0;
 }
@@ -2521,8 +2540,77 @@ static int dcp_s2r_test_t8152_release(struct apple_dcp *dcp)
 	return 0;
 }
 
+static struct dcp_s2r_test_ctx *dcp_s2r_test_ctx_of(struct apple_dcp *dcp)
+{
+	return container_of(dcp->dev, struct dcp_s2r_test_ctx, dev);
+}
+
+/* The suspend asks for this twice: around the release of the link. */
 static void dcp_s2r_test_t8152_settle(struct apple_dcp *dcp, ktime_t deadline, const char *when)
 {
+	if (!strcmp(when, "after the withdrawal"))
+		dcp->dptxport[0].connected = false;
+}
+
+/* The link work on its worker, held back until a test has seen what the resume itself did */
+static void dcp_s2r_test_link_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, ext_link_work);
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_ctx_of(dcp);
+
+	current->kunit_test = ctx->test;
+	wait_for_completion(&ctx->link_go);
+	ctx->links++;
+	dcp_ext_link_work(work);
+	current->kunit_test = NULL;
+}
+
+static void dcp_s2r_test_link_release(struct work_struct *work)
+{
+	complete(&container_of(to_delayed_work(work), struct dcp_s2r_test_ctx,
+			       link_release)->link_go);
+}
+
+/* The link work has been queued for the @n-th time: let it run. */
+static void dcp_s2r_test_link(struct kunit *test, struct dcp_s2r_test_ctx *ctx, unsigned int n)
+{
+	KUNIT_EXPECT_EQ(test, ctx->links, n - 1);
+	KUNIT_ASSERT_TRUE(test, work_busy(&ctx->dcp->ext_link_work));
+	complete(&ctx->link_go);
+	flush_work(&ctx->dcp->ext_link_work);
+	KUNIT_EXPECT_EQ(test, ctx->links, n);
+}
+
+static void dcp_s2r_test_hotplug(struct work_struct *work)
+{
+	container_of(work, struct dcp_s2r_test_ctx, con.hotplug_wq)->hotplugs++;
+}
+
+/* What comes of a CRTC's power-on and power-off in the firmware */
+static void dcp_s2r_test_t8152_poweron(struct apple_dcp *dcp)
+{
+	dcp_s2r_test_ctx_of(dcp)->powerons++;
+}
+
+static bool dcp_s2r_test_t8152_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
+{
+	dcp_s2r_test_ctx_of(dcp)->poweroffs++;
+	return true;
+}
+
+static void dcp_s2r_test_t8152_cleanup(void *data)
+{
+	struct dcp_s2r_test_ctx *ctx = data;
+
+	dcp_hdmi_disable(ctx->dcp);
+	complete_all(&ctx->link_go);
+	cancel_delayed_work_sync(&ctx->link_release);
+	flush_work(&ctx->dcp->ext_link_work);
+	cancel_delayed_work_sync(&ctx->dcp->ext_plug_wq);
+	cancel_delayed_work_sync(&ctx->dcp->hdmi_converter_off_wq);
+	cancel_delayed_work_sync(&ctx->dcp->typec_reconnect_wq);
+	cancel_work_sync(&ctx->con.hotplug_wq);
+	cancel_work_sync(&ctx->con.bl_sync_wq);
 }
 
 static void dcp_s2r_test_t8152_quiesce(struct apple_dcp *dcp)
@@ -2566,16 +2654,38 @@ static bool dcp_s2r_test_commit_disarm(struct apple_dcp *dcp)
  * What dcp_dptx_connect_report() asks of the converter before it connects the port. The output
  * has been set up by then, and with it the converter's supply.
  */
-static int dcp_s2r_test_hdmi_connect(struct apple_dcp *dcp, u32 port)
+static void dcp_s2r_test_hdmi_connect(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
 {
-	struct kunit *test;
-	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
-
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
 	ctx->hdmi_connects++;
-	if (dcp_fabric_hdmi_converter_wake(dcp))
+	if (dcp_fabric_hdmi_converter_wake(ctx->dcp))
 		ctx->hdmi_cold_connects++;
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
+}
+
+/*
+ * A port that is connected is left alone, unless its last release failed. Otherwise what its
+ * connect needs is there by then.
+ */
+static int dcp_s2r_test_t8152_connect(struct apple_dcp *dcp, u32 port)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_ctx_of(dcp);
+	struct kunit *test = ctx->test;
+
+	if (dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out)
+		return 0;
+	KUNIT_EXPECT_TRUE(test, dcp->typec_work_enabled);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+	if (dcp_is_typec_output(dcp)) {
+		KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, &ctx->route);
+		ctx->typec_connects++;
+	} else {
+		dcp_s2r_test_hdmi_connect(test, ctx);
+	}
+	dcp->dptxport[0].connected = true;
+	dcp->dptxport[0].release_timed_out = false;
+	if (ctx->plug_at_connect)
+		dcp_ext_plug_done(dcp, true);
 	return 0;
 }
 
@@ -2605,6 +2715,16 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_setup(struct kunit *test,
 	dcp->typec_work_enabled = true;
 	dev_set_drvdata(dcp->dev, dcp);
 
+	ctx->test = test;
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	init_completion(&ctx->link_go);
+	INIT_DELAYED_WORK(&ctx->link_release, dcp_s2r_test_link_release);
+	INIT_WORK(&dcp->ext_link_work, dcp_s2r_test_link_work);
+	INIT_DELAYED_WORK(&dcp->ext_plug_wq, dcp_ext_plug_work);
+	INIT_WORK(&ctx->con.hotplug_wq, dcp_s2r_test_hotplug);
+	INIT_WORK(&ctx->con.bl_sync_wq, dcp_s2r_test_noop_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_test_t8152_cleanup, ctx), 0);
+
 	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_darts);
 	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
 	kunit_activate_static_stub(test, dcp_s2r_dart_power_dark, dcp_s2r_test_t8152_dark);
@@ -2614,7 +2734,22 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_setup(struct kunit *test,
 				   dcp_s2r_test_t8152_quiesce);
 	kunit_activate_static_stub(test, dcp_t8152_commit_register, dcp_s2r_test_commit_register);
 	kunit_activate_static_stub(test, dcp_commit_stop_disarm, dcp_s2r_test_commit_disarm);
+	kunit_activate_static_stub(test, dcp_dptx_connect, dcp_s2r_test_t8152_connect);
+	kunit_activate_static_stub(test, _dcp_poweron, dcp_s2r_test_t8152_poweron);
+	kunit_activate_static_stub(test, _dcp_poweroff, dcp_s2r_test_t8152_poweroff);
 	return ctx;
+}
+
+/* Its display, lit before the sleep: @dcp drives the connector DRM has for it. */
+static void dcp_s2r_test_t8152_display(struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+
+	ctx->con.dcp = to_platform_device(dcp->dev);
+	ctx->con.connected = true;
+	dcp->connector = &ctx->con;
+	dcp->dptxport[0].connected = true;
+	dcp_mode_set_valid(&dcp->mode_state, true);
 }
 
 /* T8152's HDMI output as probe leaves it, with a display attached */
@@ -2647,7 +2782,67 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hdmi_setup(struct kunit *test)
 	/* No such interrupt: disabling and enabling it does nothing. */
 	dcp->hdmi_hpd_irq = INT_MAX;
 	dcp->fixed_phy = (struct phy *)1;
-	kunit_activate_static_stub(test, dcp_dptx_connect, dcp_s2r_test_hdmi_connect);
+	dcp_s2r_test_t8152_display(ctx);
+	dcp->fixed_connector = &ctx->con;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_ASSERT_EQ(test, dcp_hdmi_init(dcp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->hdmi);
+	dcp_hdmi_bind(dcp);
+	dcp_hdmi_enable(dcp);
+	/* Lit before the sleep, and then off for it */
+	dcp_hdmi_set_crtc(dcp, true);
+	dcp_hdmi_set_crtc(dcp, false);
+	return ctx;
+}
+
+static int dcp_s2r_test_typec_disconnect(struct platform_device *pdev, u32 port)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	disconnected_hpd_event(dcp->connector);
+	return 0;
+}
+
+/* The display of a T8152's processor is on a USB-C port. */
+static void dcp_s2r_test_t8152_port(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp_typec_route *route = &ctx->route;
+	struct apple_dcp_typec_port *port = &ctx->port;
+	struct apple_dcp *dcp = ctx->dcp;
+
+	mutex_init(&dcp->tb_lock);
+	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->modes_lock);
+	init_waitqueue_head(&dcp->typec_fw_wq);
+	spin_lock_init(&dcp->metadata.lock);
+	INIT_LIST_HEAD(&port->routes);
+	INIT_DELAYED_WORK(&port->dpms_off_unplug_wq, dcp_s2r_test_noop_work);
+	route->dcp = dcp;
+	route->port = port;
+	list_add_tail(&route->port_link, &port->routes);
+	/* No crossbar here: see dcp-fabric-topology-test.c. */
+	route->deactivate_xbar_done = true;
+	route->selected = true;
+	port->owner = route;
+	port->dp_wanted = true;
+	port->dp_hpd = true;
+	port->hpd = true;
+	port->applied_valid = true;
+	dcp->active_typec_route = route;
+	dcp->typec_connector = &ctx->con;
+	dcp->typec_cable_connected = true;
+	dcp_s2r_test_t8152_display(ctx);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, dcp_s2r_test_typec_disconnect);
+}
+
+/* T8152's HDMI processor, which drives a display on a USB-C port */
+static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hybrid_setup(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+
+	ctx->dcp->fixed_connector = &ctx->idle_con;
+	dcp_s2r_test_t8152_port(test, ctx);
 	return ctx;
 }
 
@@ -2675,21 +2870,66 @@ static int dcp_s2r_test_deep_resume(struct apple_dcp *dcp, bool slept)
 	return ret;
 }
 
-/* Suspended, or left off: what its display needs is held back. */
-static void dcp_s2r_test_t8152_held(struct kunit *test, struct dcp_s2r_test_ctx *ctx, bool held)
+/* Nothing else may touch the link: neither its works nor the HPD interrupt are on. */
+static void dcp_s2r_test_t8152_link_held(struct kunit *test, struct dcp_s2r_test_ctx *ctx,
+					 bool held)
 {
 	struct apple_dcp *dcp = ctx->dcp;
 
-	KUNIT_EXPECT_EQ(test, ctx->dcp_dark, held);
-	KUNIT_EXPECT_EQ(test, ctx->disp_dark, held);
-	KUNIT_EXPECT_EQ(test, dcp->iomfb.presentation_paused, held);
+	KUNIT_EXPECT_EQ(test, dcp->t8152_link_down, held);
 	KUNIT_EXPECT_EQ(test, dcp->typec_work_enabled, !held);
 	KUNIT_EXPECT_EQ(test, dcp->s2r_hdmi_irq_disabled, held && dcp->hdmi_hpd_irq);
 }
 
+/* Suspended, or left off: what its display needs is held back. */
+static void dcp_s2r_test_t8152_held(struct kunit *test, struct dcp_s2r_test_ctx *ctx, bool held)
+{
+	KUNIT_EXPECT_EQ(test, ctx->dcp_dark, held);
+	KUNIT_EXPECT_EQ(test, ctx->disp_dark, held);
+	KUNIT_EXPECT_EQ(test, ctx->dcp->iomfb.presentation_paused, held);
+	dcp_s2r_test_t8152_link_held(test, ctx, held);
+}
+
+/* After the resume: the firmware runs, and the link is the link work's. */
+static void dcp_s2r_test_t8152_resumed(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	KUNIT_EXPECT_FALSE(test, ctx->dcp_dark || ctx->disp_dark);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp->ext_relinking));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->con.connected));
+	dcp_s2r_test_t8152_link_held(test, ctx, true);
+}
+
+/* What dcpep_cb_hotplug() does for a plug */
+static void dcp_s2r_test_t8152_cb_plug(struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+
+	if (READ_ONCE(dcp->ext_plug_wait))
+		dcp_ext_plug_done(dcp, true);
+	dcp_hdmi_replugged(dcp);
+	if (dcp_mode_hotplug(&dcp->mode_state, true, &ctx->con.connected) & DCP_HOTPLUG_NOTIFY)
+		dcp_queue_hotplug(&ctx->con);
+}
+
+/* The firmware reports the display plugged, which ends the wait for it. */
+static void dcp_s2r_test_t8152_plug(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	unsigned int hotplugs;
+
+	flush_work(&ctx->con.hotplug_wq);
+	hotplugs = ctx->hotplugs;
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp->ext_plug_wait));
+	dcp_s2r_test_t8152_cb_plug(ctx);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->ext_relinking));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->mode_state.unplug_held));
+	flush_work(&ctx->con.hotplug_wq);
+	KUNIT_EXPECT_GT(test, ctx->hotplugs, hotplugs);
+}
+
 /*
- * T8152: the HDMI converter is off in a deep sleep, and the wake powers it up for a connect
- * that takes it for a cold one. The port's +5 V stays on.
+ * T8152: the HDMI converter is off in a deep sleep, and the link work after the wake powers it
+ * up for a connect that takes it for a cold one. The port's +5 V stays on.
  */
 static void dcp_s2r_t8152_converter_off_in_sleep(struct kunit *test)
 {
@@ -2702,21 +2942,36 @@ static void dcp_s2r_t8152_converter_off_in_sleep(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 0);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_5V], 1);
 
+		/* Nothing of the link is in the resume. */
 		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
 		KUNIT_EXPECT_EQ(test, ctx->nops, sleep);
 		KUNIT_EXPECT_EQ(test, ctx->ops[sleep - 1], DCP_S2R_TEST_EXT_RTKIT_SLEEP);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep - 1);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 0);
+		dcp_s2r_test_t8152_resumed(test, ctx);
+
+		dcp_s2r_test_link(test, ctx, sleep);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_cold_connects, sleep);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->hdmi_converter_off_wq));
+		dcp_s2r_test_t8152_held(test, ctx, false);
+		dcp_s2r_test_t8152_plug(test, ctx);
 	}
 
-	/* The display went meanwhile: no connect, and the converter is to go off again. */
+	/*
+	 * The display went meanwhile: no connect, nothing to wait for, and DRM learns of it. The
+	 * converter is to go off again.
+	 */
 	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
 	ctx->hdmi_lines[DCP_S2R_TEST_HDMI_HPD] = 0;
 	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	dcp_s2r_test_link(test, ctx, 3);
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 2U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->con.connected));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait));
 	KUNIT_EXPECT_TRUE(test, cancel_delayed_work_sync(&dcp->hdmi_converter_off_wq));
+	dcp_s2r_test_t8152_held(test, ctx, false);
 }
 
 /*
@@ -2744,17 +2999,21 @@ static void dcp_s2r_t8152_refused_sleep(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, ctx->nops, slept);
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+		dcp_s2r_test_t8152_resumed(test, ctx);
+
+		dcp_s2r_test_link(test, ctx, sleep);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_cold_connects, sleep);
 		KUNIT_EXPECT_GE(test, ctx->hdmi_converter_off_us,
 				DCP_T8152_CONVERTER_OFF_MS * USEC_PER_MSEC);
 		dcp_s2r_test_t8152_held(test, ctx, false);
+		dcp_s2r_test_t8152_plug(test, ctx);
 	}
 }
 
 /*
  * T8152: a DART that is still busy, or a stop that can't be handed over, refuses the sleep.
- * The PM core calls no resume then, so the suspend itself connects the display again. Its
+ * The PM core calls no resume then, so the suspend itself has the display connected again. Its
  * converter has stayed on.
  */
 static void dcp_s2r_t8152_failed_suspend(struct kunit *test)
@@ -2772,12 +3031,65 @@ static void dcp_s2r_t8152_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, ctx->registered);
 		KUNIT_EXPECT_FALSE(test, dcp->commit_stop_armed);
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+		dcp_s2r_test_t8152_resumed(test, ctx);
+
+		dcp_s2r_test_link(test, ctx, i + 1);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, i + 1);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_cold_connects, 0U);
 		KUNIT_EXPECT_EQ(test, ctx->hdmi_lines[DCP_S2R_TEST_HDMI_CONVERTER], 1);
 		dcp_s2r_test_t8152_held(test, ctx, false);
+		dcp_s2r_test_t8152_plug(test, ctx);
 	}
 	KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+}
+
+static int dcp_s2r_test_disconnect_fails(struct apple_dcp *dcp)
+{
+	return dcp_s2r_test_ctx_of(dcp)->disconnect_ret;
+}
+
+/*
+ * T8152: the firmware doesn't release the link in time, or refuses to, and that refuses the sleep
+ * as well. Whether the link is still up is not known. So it is set up again in every case, and DRM
+ * waits for the plug of that.
+ */
+static void dcp_s2r_test_t8152_not_released(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	static const int errors[] = { -ETIMEDOUT, -EIO };
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int i, setups = ctx->hdmi_setups;
+
+	kunit_activate_static_stub(test, dcp_s2r_ext_disconnect, dcp_s2r_test_disconnect_fails);
+	for (i = 0; i < ARRAY_SIZE(errors); i++) {
+		ctx->disconnect_ret = errors[i];
+		KUNIT_EXPECT_EQ(test, dcp_s2r_test_deep_suspend(dcp), errors[i]);
+		KUNIT_EXPECT_FALSE(test, ctx->registered);
+		dcp_s2r_test_t8152_resumed(test, ctx);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+		KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(to_platform_device(dcp->dev)));
+
+		dcp_s2r_test_link(test, ctx, i + 1);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects + ctx->typec_connects, i + 1);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_plug_wq));
+		dcp_s2r_test_t8152_held(test, ctx, false);
+		dcp_s2r_test_t8152_plug(test, ctx);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->con.connected));
+		dcp_mode_set_valid(&dcp->mode_state, true);
+	}
+	/* The HDMI port's converter has been on, and its output isn't set up under a live link. */
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_cold_connects, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_setups, setups);
+}
+
+static void dcp_s2r_t8152_hdmi_not_released(struct kunit *test)
+{
+	dcp_s2r_test_t8152_not_released(test, dcp_s2r_t8152_hdmi_setup(test));
+}
+
+static void dcp_s2r_t8152_hybrid_not_released(struct kunit *test)
+{
+	dcp_s2r_test_t8152_not_released(test, dcp_s2r_t8152_hybrid_setup(test));
 }
 
 /* The display stays off without its firmware, and the next deep sleep is refused. */
@@ -2785,20 +3097,29 @@ static void dcp_s2r_test_t8152_lost(struct kunit *test, bool slept)
 {
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
 	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int hotplugs;
 
 	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	flush_work(&ctx->con.hotplug_wq);
+	hotplugs = ctx->hotplugs;
 	ctx->rtkit_wake_ret = -ETIMEDOUT;
 	WRITE_ONCE(dcp->crashed, !slept);
 	KUNIT_EXPECT_EQ(test, dcp_s2r_test_deep_resume(dcp, slept), 0);
+	/* The hotplug work then takes the display away from DRM. */
+	flush_work(&ctx->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hotplugs, hotplugs + 1);
 	KUNIT_EXPECT_EQ(test, ctx->nops, slept);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->s2r_fw_down), slept);
-	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 0U);
+	/* No link comes back, and DRM doesn't wait for one. */
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
 	dcp_s2r_test_t8152_held(test, ctx, true);
 
 	/* Refused before anything is touched, so nothing is given back either. */
 	KUNIT_EXPECT_EQ(test, dcp_s2r_test_deep_suspend(dcp), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, ctx->registered);
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 0U);
 	dcp_s2r_test_t8152_held(test, ctx, true);
 }
@@ -2815,9 +3136,320 @@ static void dcp_s2r_t8152_restart_failed(struct kunit *test)
 	dcp_s2r_test_t8152_lost(test, true);
 }
 
+/* T8152: the firmware crashes between the resume and the link work, which calls it no more. */
+static void dcp_s2r_t8152_crashed_before_link(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	WRITE_ONCE(dcp->crashed, true);
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
+	dcp_s2r_test_t8152_link_held(test, ctx, true);
+}
+
+/*
+ * T8152: DRM's resume turns the CRTC on, and that may come at any time of the display's way
+ * back. Until the plug the firmware hears nothing of it. The pipe is powered on once, with the
+ * first mode set from then on, and a CRTC that DRM turns off meanwhile stays off.
+ */
+static void dcp_s2r_test_t8152_crtc_on(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+	struct platform_device *pdev = to_platform_device(dcp->dev);
+	enum { AT_RESUME, AFTER_LINK, AFTER_PLUG, OFF_AGAIN, N };
+	unsigned int when, sleep = 0;
+	bool typec = dcp_is_typec_output(dcp);
+
+	for (when = AT_RESUME; when < N; when++) {
+		dcp_crtc_poweroff(pdev);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->typec_crtc_off), typec);
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+		dcp_s2r_test_t8152_resumed(test, ctx);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+		ctx->powerons = 0;
+		ctx->poweroffs = 0;
+
+		if (when == AT_RESUME || when == OFF_AGAIN)
+			KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+		dcp_s2r_test_link(test, ctx, ++sleep);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking));
+		if (when == AFTER_LINK)
+			KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+		if (when == OFF_AGAIN)
+			KUNIT_EXPECT_FALSE(test, dcp_crtc_poweroff(pdev));
+		KUNIT_EXPECT_EQ(test, ctx->powerons + ctx->poweroffs, 0U);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking));
+		/* The hotplug worker sets the mode of a USB-C display only with its CRTC on. */
+		KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->typec_crtc_off),
+				typec && when >= AFTER_PLUG);
+
+		dcp_s2r_test_t8152_plug(test, ctx);
+		KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(pdev));
+		KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+		KUNIT_EXPECT_EQ(test, ctx->powerons, 1U);
+		KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(pdev));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+		dcp_mode_set_valid(&dcp->mode_state, true);
+	}
+	/* Each link was set up once, by the link work alone. */
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects + ctx->typec_connects, sleep);
+}
+
+static void dcp_s2r_t8152_hdmi_crtc_on(struct kunit *test)
+{
+	dcp_s2r_test_t8152_crtc_on(test, dcp_s2r_t8152_hdmi_setup(test));
+}
+
+static void dcp_s2r_t8152_hybrid_crtc_on(struct kunit *test)
+{
+	dcp_s2r_test_t8152_crtc_on(test, dcp_s2r_t8152_hybrid_setup(test));
+}
+
+/*
+ * T8152: the display leaves while its plug is waited for. That ends the wait: its CRTC goes off
+ * as after any unplug, and the next display is powered on as any other.
+ */
+static void dcp_s2r_test_t8152_left(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+	struct platform_device *pdev = to_platform_device(dcp->dev);
+	unsigned long start;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking) && READ_ONCE(dcp->ext_plug_wait));
+
+	if (dcp_is_typec_output(dcp)) {
+		dcp->typec_unplugs++;
+		WRITE_ONCE(dcp->typec_cable_connected, false);
+	} else {
+		ctx->hdmi_lines[DCP_S2R_TEST_HDMI_HPD] = 0;
+	}
+	disconnected_hpd_event(&ctx->con);
+	KUNIT_EXPECT_EQ(test, ctx->poweroffs, 0U);
+	start = jiffies;
+	dcp_crtc_poweroff(pdev);
+	KUNIT_EXPECT_EQ(test, ctx->poweroffs, 1U);
+	/* The firmware never had it plugged in, so there is no report of its unplug to wait for. */
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), DCP_TYPEC_FW_UNPLUG_MS / 2);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+
+	KUNIT_EXPECT_EQ(test, ctx->powerons, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->powerons, 1U);
+}
+
+static void dcp_s2r_t8152_hdmi_left(struct kunit *test)
+{
+	dcp_s2r_test_t8152_left(test, dcp_s2r_t8152_hdmi_setup(test));
+}
+
+static void dcp_s2r_t8152_hybrid_left(struct kunit *test)
+{
+	dcp_s2r_test_t8152_left(test, dcp_s2r_t8152_hybrid_setup(test));
+}
+
+/* On other SoCs such a CRTC keeps its state while its display relinks. */
+static void dcp_s2r_relinking_crtc_elsewhere(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_setup(test, &apple_dcp_hw_t6041_dcpext,
+							   "apple,t6041-dcpext");
+	struct apple_dcp *dcp = ctx->dcp;
+	struct platform_device *pdev = to_platform_device(dcp->dev);
+
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->typec_cable_connected = true;
+	WRITE_ONCE(dcp->ext_relinking, true);
+	WRITE_ONCE(dcp->typec_crtc_off, true);
+	KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_crtc_off));
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	KUNIT_EXPECT_FALSE(test, dcp_crtc_poweroff(pdev));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_crtc_off));
+	KUNIT_EXPECT_EQ(test, ctx->powerons + ctx->poweroffs, 0U);
+	/* Their sleeps and unbinds have nothing to wait for. */
+	dcp_t8152_link_stop(dcp);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking));
+}
+
+/* T8152: the plug comes before the connect returns. It counts, and nothing waits after it. */
+static void dcp_s2r_t8152_early_plug(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	ctx->plug_at_connect = true;
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_plug_wq));
+	flush_work(&ctx->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hotplugs, 1U);
+}
+
+/*
+ * T8152: an HDMI display that never reports back. DRM is not held up for longer than that wait.
+ * Until the display counts as unplugged or is plugged in, its mode set waits
+ * (dcp_mode_await_plug()).
+ */
+static void dcp_s2r_t8152_no_plug(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int hotplugs;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_plug_wq));
+	flush_work(&ctx->con.hotplug_wq);
+	hotplugs = ctx->hotplugs;
+
+	mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq, 0);
+	flush_delayed_work(&dcp->ext_plug_wq);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait));
+	flush_work(&ctx->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hotplugs, hotplugs + 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->con.connected));
+	KUNIT_EXPECT_TRUE(test, dcp_mode_await_plug(&dcp->mode_state, &ctx->con.connected));
+
+	/* Its plug comes after all. */
+	dcp_s2r_test_t8152_cb_plug(ctx);
+	KUNIT_EXPECT_FALSE(test, dcp_mode_await_plug(&dcp->mode_state, &ctx->con.connected));
+	flush_work(&ctx->con.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, ctx->hotplugs, hotplugs + 2);
+}
+
+/*
+ * T8152: the next sleep begins while the link work still runs. It waits for it, whatever its
+ * kind. Then a deep sleep takes the link down again and waits for its plug no longer, and a
+ * suspend-to-idle leaves both as they are.
+ */
+static void dcp_s2r_t8152_next_sleep(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int sleep;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	for (sleep = 1; sleep <= 3; sleep++) {
+		/* Slept, refused, slept */
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, sleep != 2), 0);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep - 1);
+		schedule_delayed_work(&ctx->link_release, msecs_to_jiffies(30));
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+		KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->dptxport[0].connected));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_plug_wq));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_plug_wait));
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking));
+		dcp_s2r_test_t8152_held(test, ctx, true);
+	}
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	kunit_deactivate_static_stub(test, dcp_commit_stop_disarm);
+	schedule_delayed_work(&ctx->link_release, msecs_to_jiffies(30));
+	KUNIT_ASSERT_EQ(test, dcp_platform_suspend(dcp->dev), 0);
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->dptxport[0].connected));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_relinking) && READ_ONCE(dcp->ext_plug_wait));
+	KUNIT_ASSERT_EQ(test, dcp_platform_resume(dcp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->links, sleep);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, sleep);
+	dcp_s2r_test_t8152_held(test, ctx, false);
+	dcp_s2r_test_t8152_plug(test, ctx);
+}
+
+static void dcp_s2r_test_dark_wake(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(ctx->dcp), 0);
+	ctx->slept = true;
+	pm_set_resume_via_firmware();
+	pm_set_dark_wake();
+	KUNIT_ASSERT_EQ(test, dcp_platform_resume(ctx->dcp->dev), 0);
+	dcp_platform_complete(ctx->dcp->dev);
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_FALSE(test, work_busy(&ctx->dcp->ext_link_work));
+	dcp_s2r_test_t8152_resumed(test, ctx);
+}
+
+/*
+ * T8152: a dark wake sleeps again at once, so the link stays down through it, however many
+ * follow. The full wake brings it back, or the end of a dark wake that no resume follows.
+ */
+static void dcp_s2r_test_t8152_dark_wakes(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int dark, round;
+
+	for (round = 1; round <= 2; round++) {
+		for (dark = 0; dark < 2; dark++)
+			dcp_s2r_test_dark_wake(test, ctx);
+		if (round == 1) {
+			KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+			KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+		}
+		dcp_platform_complete(dcp->dev);
+		dcp_s2r_test_link(test, ctx, round);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects + ctx->typec_connects, round);
+		dcp_s2r_test_t8152_held(test, ctx, false);
+		/* Switched off once, its works take what is queued on them again. */
+		flush_delayed_work(&dcp->typec_reconnect_wq);
+		KUNIT_EXPECT_TRUE(test, queue_delayed_work(system_dfl_wq,
+							   &dcp->typec_reconnect_wq, 0));
+		dcp_s2r_test_t8152_plug(test, ctx);
+	}
+}
+
+static void dcp_s2r_t8152_hdmi_dark_wake(struct kunit *test)
+{
+	dcp_s2r_test_t8152_dark_wakes(test, dcp_s2r_t8152_hdmi_setup(test));
+}
+
+/*
+ * T8152: the suspend after a dark wake fails. That brings the link back, and the end of this
+ * sleep's transition, which finishes a dark wake otherwise, must not take it down again.
+ */
+static void dcp_s2r_test_t8152_dark_wake_failed(struct kunit *test,
+						struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp_s2r_test_dark_wake(test, ctx);
+	ctx->register_ret = -ENOSPC;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), -ENOSPC);
+	dcp_s2r_test_link(test, ctx, 1);
+	dcp_s2r_test_t8152_plug(test, ctx);
+	KUNIT_EXPECT_EQ(test, dcp_poweron(to_platform_device(dcp->dev)), 0);
+	dcp_mode_set_valid(&dcp->mode_state, true);
+
+	dcp_platform_complete(dcp->dev);
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(to_platform_device(dcp->dev)));
+}
+
+static void dcp_s2r_t8152_hdmi_dark_wake_failed(struct kunit *test)
+{
+	dcp_s2r_test_t8152_dark_wake_failed(test, dcp_s2r_t8152_hdmi_setup(test));
+}
+
 /*
  * T8152: the USB-C port held for the sleep is free again after it, refused or not, and with
- * or without the firmware: another processor may drive its display.
+ * or without the firmware: another processor may drive its display. That left with the sleep,
+ * so there is no link to set up, and nobody waits for a plug.
  */
 static void dcp_s2r_t8152_port_given_back(struct kunit *test)
 {
@@ -2831,6 +3463,7 @@ static void dcp_s2r_t8152_port_given_back(struct kunit *test)
 								   "apple,t8152-dcpext");
 		struct apple_dcp *dcp = ctx->dcp;
 
+		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
 		dcp_s2r_test_t8152_held(test, ctx, true);
 		/* As dcp_fabric_sleep_release() leaves it */
@@ -2844,9 +3477,197 @@ static void dcp_s2r_t8152_port_given_back(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, ctx->nops, how == SLEPT);
 		KUNIT_EXPECT_FALSE(test, port->sleep_held);
 		KUNIT_EXPECT_FALSE(test, port->applied_valid);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
+		if (how == CRASHED)
+			KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+		else
+			dcp_s2r_test_link(test, ctx, 1);
+		KUNIT_EXPECT_EQ(test, ctx->typec_connects, 0U);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_plug_wait));
 		dcp_s2r_test_t8152_held(test, ctx, how == CRASHED);
 	}
 }
+
+/*
+ * T8152: the firmware does not plug a USB-C display in again. After the wait DRM has it no more
+ * than the firmware, whether its CRTC is on or off. Its port and its link stay, and a plug that
+ * comes after all connects it again.
+ */
+static void dcp_s2r_test_t8152_overdue(struct kunit *test, struct dcp_s2r_test_ctx *ctx)
+{
+	struct apple_dcp *dcp = ctx->dcp;
+	struct platform_device *pdev = to_platform_device(dcp->dev);
+	unsigned int crtc_on, hotplugs;
+
+	for (crtc_on = 0; crtc_on < 2; crtc_on++) {
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+		if (crtc_on)
+			KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+		dcp_s2r_test_link(test, ctx, crtc_on + 1);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->con.connected));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->ext_plug_wq));
+		flush_work(&ctx->con.hotplug_wq);
+		hotplugs = ctx->hotplugs;
+
+		mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq, 0);
+		flush_delayed_work(&dcp->ext_plug_wq);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->con.connected));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) ||
+				   READ_ONCE(dcp->ext_plug_wait));
+		flush_work(&ctx->con.hotplug_wq);
+		KUNIT_EXPECT_EQ(test, ctx->hotplugs, hotplugs + 1);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, &ctx->route);
+		KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, &ctx->route);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_cable_connected));
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->dptxport[0].connected));
+
+		/* DRM turns its CRTC off, as after any unplug. */
+		ctx->powerons = 0;
+		ctx->poweroffs = 0;
+		if (crtc_on)
+			dcp_crtc_poweroff(pdev);
+		KUNIT_EXPECT_EQ(test, ctx->poweroffs, crtc_on);
+
+		dcp_s2r_test_t8152_cb_plug(ctx);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->con.connected));
+		flush_work(&ctx->con.hotplug_wq);
+		KUNIT_EXPECT_EQ(test, ctx->hotplugs, hotplugs + 2);
+		KUNIT_EXPECT_EQ(test, dcp_poweron(pdev), 0);
+		KUNIT_EXPECT_EQ(test, ctx->powerons, 1U);
+		KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(pdev));
+		dcp_mode_set_valid(&dcp->mode_state, true);
+	}
+}
+
+static void dcp_s2r_t8152_hybrid_overdue(struct kunit *test)
+{
+	dcp_s2r_test_t8152_overdue(test, dcp_s2r_t8152_hybrid_setup(test));
+}
+
+/*
+ * T8152: the plug comes just as the wait for it ends. The wait ends under the lock that the plug
+ * takes next, so the display can't be taken away after it. This needs a second CPU.
+ */
+static void dcp_s2r_t8152_plug_at_limit(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hybrid_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	dcp_s2r_test_link(test, ctx, 1);
+
+	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock) {
+		mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq, 0);
+		mdelay(20);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->ext_plug_wait));
+		dcp_ext_plug_done(dcp, true);
+	}
+	flush_delayed_work(&dcp->ext_plug_wq);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->con.connected));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
+}
+
+/*
+ * T8152: the HDMI port's processor drives a display on a USB-C port. That is where it is
+ * connected again. A tunnel stays with it over the sleep, and so does not count as on its way.
+ */
+static void dcp_s2r_test_t8152_hybrid(struct kunit *test, bool tunnel)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hybrid_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	ctx->route.tunnel = tunnel;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->ext_relinking), !tunnel);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, &ctx->route);
+	KUNIT_EXPECT_EQ(test, ctx->typec_connects, !tunnel);
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->ext_plug_wait), !tunnel);
+	dcp_s2r_test_t8152_held(test, ctx, false);
+	if (!tunnel)
+		dcp_s2r_test_t8152_plug(test, ctx);
+}
+
+static void dcp_s2r_t8152_hybrid_direct(struct kunit *test)
+{
+	dcp_s2r_test_t8152_hybrid(test, false);
+}
+
+static void dcp_s2r_t8152_hybrid_tunnel(struct kunit *test)
+{
+	dcp_s2r_test_t8152_hybrid(test, true);
+}
+
+/* T8152: there was no display before the sleep. One that came meanwhile is a new display. */
+static void dcp_s2r_t8152_no_display(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	unsigned int comes;
+
+	ctx->con.connected = false;
+	dcp->dptxport[0].connected = false;
+	for (comes = 0; comes < 2; comes++) {
+		ctx->hdmi_lines[DCP_S2R_TEST_HDMI_HPD] = 0;
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
+		ctx->hdmi_lines[DCP_S2R_TEST_HDMI_HPD] = comes;
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+		dcp_s2r_test_link(test, ctx, comes + 1);
+		KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, comes);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_plug_wait));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_plug_wq));
+		dcp_s2r_test_t8152_held(test, ctx, false);
+	}
+}
+
+/* T8152: an unbind waits for the link work too, and leaves nothing that still comes. */
+static void dcp_s2r_t8152_unbind(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	schedule_delayed_work(&ctx->link_release, msecs_to_jiffies(30));
+	/* The rest of the unbind is not for this fixture. */
+	WRITE_ONCE(dcp->ext_dead, true);
+	dcp_comp_unbind(dcp->dev, NULL, NULL);
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_plug_wq));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) || READ_ONCE(dcp->ext_plug_wait));
+}
+
+#ifdef CONFIG_HIBERNATION
+/* T8152: a hibernation leaves the link alone. It only waits for one that is being set up. */
+static void dcp_s2r_t8152_hibernation(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, dcp_platform_freeze(dcp->dev), 0);
+	KUNIT_ASSERT_EQ(test, dcp_platform_thaw(dcp->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->links, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->dptxport[0].connected));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking) || dcp->t8152_link_down);
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	schedule_delayed_work(&ctx->link_release, msecs_to_jiffies(30));
+	KUNIT_ASSERT_EQ(test, dcp_platform_freeze(dcp->dev), 0);
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 1U);
+	KUNIT_ASSERT_EQ(test, dcp_platform_thaw(dcp->dev), 0);
+	dcp_s2r_test_t8152_plug(test, ctx);
+}
+#endif
 
 /* T8152: right before the commit, a firmware that could not idle there refuses the sleep. */
 static void dcp_s2r_t8152_last_check(struct kunit *test)
@@ -2898,7 +3719,29 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8152_failed_suspend),
 	KUNIT_CASE(dcp_s2r_t8152_crashed_before_commit),
 	KUNIT_CASE(dcp_s2r_t8152_restart_failed),
+	KUNIT_CASE(dcp_s2r_t8152_crashed_before_link),
+	KUNIT_CASE(dcp_s2r_t8152_hdmi_not_released),
+	KUNIT_CASE(dcp_s2r_t8152_hybrid_not_released),
+	KUNIT_CASE(dcp_s2r_t8152_hdmi_crtc_on),
+	KUNIT_CASE(dcp_s2r_t8152_hybrid_crtc_on),
+	KUNIT_CASE(dcp_s2r_t8152_hdmi_left),
+	KUNIT_CASE(dcp_s2r_t8152_hybrid_left),
+	KUNIT_CASE(dcp_s2r_relinking_crtc_elsewhere),
+	KUNIT_CASE(dcp_s2r_t8152_early_plug),
+	KUNIT_CASE(dcp_s2r_t8152_no_plug),
+	KUNIT_CASE(dcp_s2r_t8152_no_display),
+	KUNIT_CASE(dcp_s2r_t8152_next_sleep),
+	KUNIT_CASE(dcp_s2r_t8152_hdmi_dark_wake),
+	KUNIT_CASE(dcp_s2r_t8152_hdmi_dark_wake_failed),
+	KUNIT_CASE(dcp_s2r_t8152_hybrid_direct),
+	KUNIT_CASE(dcp_s2r_t8152_hybrid_tunnel),
 	KUNIT_CASE(dcp_s2r_t8152_port_given_back),
+	KUNIT_CASE(dcp_s2r_t8152_hybrid_overdue),
+	KUNIT_CASE(dcp_s2r_t8152_plug_at_limit),
+	KUNIT_CASE(dcp_s2r_t8152_unbind),
+#ifdef CONFIG_HIBERNATION
+	KUNIT_CASE(dcp_s2r_t8152_hibernation),
+#endif
 	KUNIT_CASE(dcp_s2r_t8152_last_check),
 #endif
 	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),

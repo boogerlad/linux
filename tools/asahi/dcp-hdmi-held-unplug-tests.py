@@ -650,7 +650,10 @@ static void dcp_enable_typec_work(struct apple_dcp *d)
 	dcp_hdmi_enable(d);
 }
 
-/* On some Macs a work sets the link up again after a sleep. */
+/* On some Macs a work sets the link up again after a sleep. Here not on a T8152, where it goes another way. */
+static bool dcp_t8152_s2r_sleep(struct apple_dcp *d) { (void)d; return false; }
+static void dcp_t8152_link_up(struct apple_dcp *d) { (void)d; }
+static bool dcp_t8152_plug_overdue(struct apple_dcp *d) { (void)d; return false; }
 static int iomfb_system_power_v26_6_desktop(struct apple_dcp *d, bool on) { (void)d; (void)on; return 0; }
 static void dcp_fixed_phy_up(struct apple_dcp *d) { (void)d; }
 static bool dcp_fixed_hdmi(struct apple_dcp *d) { (void)d; return true; }
@@ -1829,7 +1832,8 @@ def extract(root):
                               functions(DCP, ('dcp_session_locked', 'dcp_session_valid_locked')))),
         'reconnect': functions(DCP, RECONNECT),
         # Who disconnects the display
-        'disconnect': static(DCP, 'disconnected_hpd_event'),
+        'disconnect': (function(src[DCP], 'dcp_display_gone') + '\n' +
+                       static(DCP, 'disconnected_hpd_event')),
         'release': static(DCP, 'dcp_dptx_disconnect'),
         'gone': static(DCP, 'dcp_fixed_display_gone'),
         'yield': static(DCP, 'dcp_hdmi_yield_link'),

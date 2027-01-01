@@ -3903,16 +3903,16 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
 		WRITE_ONCE(dcp->ext272_pipe_off, true);
 	/*
-	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
-	 * the sleep. The display is still there, and the link work after the wake brings it
-	 * back (see dcp_ext_link_down()).
+	 * T6040, T8152 S2R: the unplug an external output reports when its link and pipe go
+	 * down for the sleep. The display is still there, and the link work after the wake
+	 * brings it back (see dcp_ext_link_down(), dcp_t8152_s2r_suspend()).
 	 */
 	if (!(*connected) && READ_ONCE(dcp->ext_relinking)) {
 		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
-	/* T6040 S2R: the display is back, which the link work waits for. */
+	/* T6040, T8152 S2R: the display is back, which the link work waits for. */
 	if (*connected && READ_ONCE(dcp->ext_plug_wait))
 		dcp_ext_plug_done(dcp, true);
 	/* DCP lost a sink which is still attached, see dcp_typec_relink() */

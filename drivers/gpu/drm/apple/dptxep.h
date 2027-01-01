@@ -65,8 +65,9 @@ struct dptx_port {
 	 */
 	bool release_owed;
 	/*
-	 * The last release of the display timed out. The firmware may have
-	 * carried it out late, so @connected may be stale.
+	 * The last release of the display timed out, or failed for a T8152's
+	 * sleep. The firmware may have carried it out late, so @connected may
+	 * be stale.
 	 */
 	bool release_timed_out;
 	/* A published session closed; unlike initial discovery, this is terminal. */

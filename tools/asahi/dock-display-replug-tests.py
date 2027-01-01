@@ -279,6 +279,8 @@ static void iomfb_blank_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static int iomfb_m4_blank(struct apple_dcp *d) { (void)d; abort(); }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
+/* A CRTC that changes while a T8152's link comes back after a sleep: see dcp_s2r_test.c. */
+static void dcp_t8152_relinking_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static bool _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; return true; }
 static inline void dcp_fabric_pmp_crtc_off(struct apple_dcp *d, bool stop_confirmed) { (void)d; (void)stop_confirmed; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }

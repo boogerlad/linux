@@ -107,6 +107,8 @@ static bool dcp_is_external_h17p(struct apple_dcp *p) { return p->external; }
 static bool dcp_is_ext26(struct apple_dcp *p) { (void)p;return false; }
 static bool dcp_is_retained_external(struct apple_dcp *p) { return dcp_is_external_h17p(p); }
 static bool dcp_hib_gated(const struct apple_dcp *p) { (void)p;return false; }
+/* A CRTC that changes while a T8152's link comes back after a sleep: see dcp_s2r_test.c. */
+static void dcp_t8152_relinking_crtc(struct apple_dcp *p, bool on) { (void)p;(void)on; }
 static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected native26 work flush"); }
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }

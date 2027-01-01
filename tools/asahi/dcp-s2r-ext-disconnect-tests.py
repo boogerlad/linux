@@ -65,8 +65,8 @@ MUTATIONS = {
     ),
     # Bypass retained-external routing for H17P.
     "skip-retained": (
-        "\tbool set_crtc_off = false;\n\tbool prev_crtc_off = false;\n\tint ret;\n\n\tif (dcp_is_retained_external(dcp))\n\t\treturn dcp_external_disconnect(dcp, false);\n",
-        "\tbool set_crtc_off = false;\n\tbool prev_crtc_off = false;\n\tint ret;\n",
+        "\tKUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_disconnect, dcp);\n\tif (dcp_is_retained_external(dcp))\n\t\treturn dcp_external_disconnect(dcp, false);\n",
+        "\tKUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_disconnect, dcp);\n",
     ),
     # Ignore tiled split port 1 during sleep link withdrawal.
     "skip-split": (
@@ -108,6 +108,7 @@ typedef uint32_t u32;
 #define DCP_FIRMWARE_V_27_0 27
 #define DCP_FIRMWARE_H17P 17
 #define dev_warn(...) ((void)0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 static int *mutex_enter(int *lock)
 {
 	assert(!*lock);

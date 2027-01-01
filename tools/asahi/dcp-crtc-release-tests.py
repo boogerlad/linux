@@ -319,6 +319,7 @@ body = ''
 for f, name in (('apple_drv.c', 'apple_connector_queue_release_crtc'),
                 ('iomfb.c', 'dcp_release_crtc'),
                 ('iomfb.c', 'apple_connector_release_crtc'),
+                ('dcp.c', 'dcp_display_gone'),
                 ('dcp.c', 'disconnected_hpd_event')):
     body += function(f, name) + '\n'
 body += function('dcp-fabric-effects.h', 'dcp_fabric_unplug_pending')

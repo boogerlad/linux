@@ -100,18 +100,25 @@ static inline unsigned int dcp_mode_withdraw(struct dcp_mode_state *state)
  * The driver itself finds the display gone: the connector shows it at once. A plug
  * that waits for a mode set's end is older, and does not bring the display back.
  */
-static inline void dcp_mode_disconnect(struct dcp_mode_state *state,
-				       bool *connector_connected)
+static inline void dcp_mode_disconnect_locked(struct dcp_mode_state *state,
+					      bool *connector_connected)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&state->lock, flags);
+	lockdep_assert_held(&state->lock);
 	state->valid = false;
 	state->invalidated = true;
 	state->connected_pending = false;
 	state->unplug_held = false;
 	state->awaits_plug = false;
 	WRITE_ONCE(*connector_connected, false);
+}
+
+static inline void dcp_mode_disconnect(struct dcp_mode_state *state,
+				       bool *connector_connected)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&state->lock, flags);
+	dcp_mode_disconnect_locked(state, connector_connected);
 	spin_unlock_irqrestore(&state->lock, flags);
 }
 

@@ -40,7 +40,7 @@ PRELUDE = r'''
 #define dev_dbg(dev, ...) ((void)(dev))
 enum { DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_27_0 };
 struct drm_display_mode { int hdisplay; };
-struct drm_crtc_state { bool active; struct drm_display_mode mode; };
+struct drm_crtc_state { bool active, color_mgmt_changed; struct drm_display_mode mode; };
 struct drm_crtc { int unused; };
 struct drm_atomic_commit { struct drm_crtc_state *crtc_state; };
 struct platform_device { int unused; };
@@ -48,7 +48,7 @@ struct apple_connector { bool connected; };
 struct dcp_desktop_state { bool ext_pipe_off; };
 struct apple_dcp {
 	int fw_compat;
-	bool main_display, listed, ext272_pipe_off;
+	bool main_display, listed, ext272_pipe_off, t8152;
 	struct { bool valid; } mode_state;
 	struct dcp_desktop_state *desktop;
 	struct apple_connector *connector;
@@ -80,9 +80,14 @@ dcp_crtc_phys_mode(const struct drm_crtc_state *cs)
 {
 	return &cs->mode;
 }
+static bool dcp_pipe_slept(struct apple_dcp *dcp)
+{
+	return dcp->t8152 && dcp->ext272_pipe_off;
+}
 static int dcp_poweron(struct platform_device *pdev)
 {
 	assert(pdev == test_crtc.dcp);
+	test_dcp->ext272_pipe_off = false;
 	powerons++;
 	return 0;
 }
@@ -161,7 +166,15 @@ int main(void)
 	dcp.desktop = NULL;
 	dcp.ext272_pipe_off = true;
 	dcp_desktop_ext_repower(&dcp, &test_crtc.base, &commit);
-	assert(powerons == 1 && modesets == 1);
+	assert(powerons == 1 && modesets == 1 && !crtc_state.color_mgmt_changed);
+
+	/* T8152 after a sleep: the same, and the flush that goes on sends the colours again. */
+	fresh();
+	dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp.desktop = NULL;
+	dcp.ext272_pipe_off = dcp.t8152 = true;
+	dcp_desktop_ext_repower(&dcp, &test_crtc.base, &commit);
+	assert(powerons == 1 && modesets == 1 && crtc_state.color_mgmt_changed);
 
 	puts("desktop 26.x external pipe re-power PASS");
 	return 0;

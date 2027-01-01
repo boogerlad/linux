@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <kunit/platform_device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/platform_device.h>
 #include <linux/unaligned.h>
@@ -18,6 +19,7 @@
 #include "connector.h"
 #include "dcp.h"
 #include "dcp-peer-v26_6.h"
+#include "iomfb.h"
 
 struct hotplug_fixture {
 	struct drm_device *drm;
@@ -37,6 +39,13 @@ struct hotplug_fixture {
 	/* Enabling the CRTC sets its mode, on a firmware that takes every mode. */
 	bool sets_mode;
 	int modeset_ret;
+	/* A T8152's USB-C display after a sleep */
+	struct property compatible;
+	struct device_node node;
+	struct dcp_display_mode mode;
+	unsigned int enables;
+	unsigned int powerons;
+	unsigned int modesets;
 };
 
 static enum drm_connector_status hotplug_detect(struct drm_connector *connector, bool force)
@@ -305,6 +314,198 @@ static void hotplug_retrain(struct kunit *test)
 	hotplug_expect_notification(test, connector_status_connected);
 	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
 	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 1U);
+}
+
+static void hotplug_t8152_enable(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+{
+	struct hotplug_fixture *fixture = container_of(to_apple_crtc(crtc)->dcp,
+						       struct hotplug_fixture, pipeline);
+
+	fixture->enables++;
+}
+
+static const struct drm_crtc_helper_funcs hotplug_t8152_crtc_helper_funcs = {
+	.atomic_enable = hotplug_t8152_enable,
+};
+
+static void hotplug_t8152_forget_node(void *data)
+{
+	struct hotplug_fixture *fixture = data;
+
+	fixture->dcp.dev->of_node = NULL;
+}
+
+static void hotplug_set_soc(struct hotplug_fixture *fixture, const char *compatible)
+{
+	fixture->compatible.name = "compatible";
+	fixture->compatible.value = (void *)compatible;
+	fixture->compatible.length = strlen(compatible) + 1;
+	fixture->node.properties = &fixture->compatible;
+}
+
+/* A display on a T8152 whose CRTC DRM turned on again after a sleep, and now it is plugged. */
+static struct hotplug_fixture *hotplug_t8152_slept(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_dcp *dcp = &fixture->dcp;
+
+	hotplug_set_soc(fixture, "apple,t8152-dcpext");
+	dcp->dev->of_node = &fixture->node;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, hotplug_t8152_forget_node, fixture), 0);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+
+	hotplug_assign_crtc(test, fixture, true);
+	drm_crtc_helper_add(fixture->crtc, &hotplug_t8152_crtc_helper_funcs);
+	fixture->connector.base.status = connector_status_connected;
+	fixture->connector.connected = true;
+	dcp->mode_state.valid = false;
+	dcp->ext272_pipe_off = true;
+	return fixture;
+}
+
+/*
+ * The mode set that brings a display back after a sleep is no retrain of a link that the sink
+ * dropped: it neither uses up the limit for those nor is refused by it, and while the display
+ * is on its way back nothing is set.
+ */
+static void hotplug_t8152_modeset_after_sleep(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = hotplug_t8152_slept(test);
+	struct apple_dcp *dcp = &fixture->dcp;
+	unsigned int sleep;
+
+	dcp->ext_relinking = true;
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->enables, 0U);
+	dcp->ext_relinking = false;
+	for (sleep = 1; sleep <= 7; sleep++) {
+		dcp_hotplug(&fixture->connector.hotplug_wq);
+		KUNIT_EXPECT_EQ(test, fixture->enables, sleep);
+		KUNIT_EXPECT_EQ(test, dcp->hotplug_retrains, 0U);
+	}
+
+	/* With the pipe on again the limit applies. */
+	dcp->ext272_pipe_off = false;
+	for (sleep = 1; sleep <= 7; sleep++)
+		dcp_hotplug(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_TRUE(test, dcp->hotplug_retrain_stopped);
+	KUNIT_EXPECT_EQ(test, fixture->enables, 7U + 5U);
+	dcp->ext272_pipe_off = true;
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->enables, 7U + 5U + 1U);
+}
+
+static int hotplug_t8152_poweron_stub(struct platform_device *pdev)
+{
+	struct hotplug_fixture *fixture = kunit_get_current_test()->priv;
+
+	fixture->powerons++;
+	WRITE_ONCE(fixture->dcp.ext272_pipe_off, false);
+	return 0;
+}
+
+static int hotplug_t8152_modeset_stub(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+{
+	struct hotplug_fixture *fixture = kunit_get_current_test()->priv;
+
+	fixture->modesets++;
+	KUNIT_EXPECT_EQ(kunit_get_current_test(), fixture->powerons, fixture->modesets);
+	return 0;
+}
+
+static int hotplug_t8152_poweron_fails_stub(struct platform_device *pdev)
+{
+	struct hotplug_fixture *fixture = kunit_get_current_test()->priv;
+
+	fixture->powerons++;
+	return -EIO;
+}
+
+/* A commit with the CRTC in it, as the atomic core hands it to the driver */
+static struct apple_atomic_state *hotplug_t8152_commit(struct kunit *test,
+						       struct drm_modeset_acquire_ctx *ctx)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_atomic_state *state = kzalloc_obj(*state);
+
+	KUNIT_ASSERT_NOT_NULL(test, state);
+	KUNIT_ASSERT_EQ(test, drm_atomic_commit_init(fixture->drm, &state->base), 0);
+	drm_modeset_acquire_init(ctx, 0);
+	state->base.acquire_ctx = ctx;
+	KUNIT_EXPECT_FALSE(test, IS_ERR(drm_atomic_get_crtc_state(&state->base, fixture->crtc)));
+	return state;
+}
+
+static void hotplug_t8152_commit_end(struct apple_atomic_state *state,
+				     struct drm_modeset_acquire_ctx *ctx)
+{
+	drm_atomic_commit_put(&state->base);
+	drm_modeset_drop_locks(ctx);
+	drm_modeset_acquire_fini(ctx);
+}
+
+/*
+ * DRM's resume powers the pipe on and sets its mode, both left out while the display is on its
+ * way back. If the plug comes between the two, the mode set powers the pipe on first.
+ */
+static void hotplug_t8152_plug_before_modeset(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = hotplug_t8152_slept(test);
+	struct drm_modeset_acquire_ctx ctx;
+	struct apple_atomic_state *state;
+
+	kunit_activate_static_stub(test, dcp_poweron, hotplug_t8152_poweron_fails_stub);
+	state = hotplug_t8152_commit(test, &ctx);
+	fixture->dcp.ext_relinking = true;
+	KUNIT_EXPECT_EQ(test, dcp_crtc_atomic_modeset(fixture->crtc, &state->base), 0);
+	KUNIT_EXPECT_EQ(test, fixture->powerons, 0U);
+	fixture->dcp.ext_relinking = false;
+	KUNIT_EXPECT_EQ(test, dcp_crtc_atomic_modeset(fixture->crtc, &state->base), -EIO);
+	KUNIT_EXPECT_EQ(test, fixture->powerons, 1U);
+	hotplug_t8152_commit_end(state, &ctx);
+}
+
+/*
+ * A flip can come between the plug and the hotplug worker, and powers the pipe on then. The
+ * restarted firmware has no colour matrix, so the flip has to send it. Other SoCs' external
+ * pipes, which went off with an unplug, keep to what the flip asks for.
+ */
+static void hotplug_t8152_flip_after_sleep(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = hotplug_t8152_slept(test);
+	struct apple_dcp *dcp = &fixture->dcp;
+	struct drm_modeset_acquire_ctx ctx;
+	struct apple_atomic_state *state;
+	struct drm_crtc_state *crtc_state;
+	unsigned int slept;
+
+	kunit_activate_static_stub(test, dcp_poweron, hotplug_t8152_poweron_stub);
+	kunit_activate_static_stub(test, dcp_crtc_atomic_modeset, hotplug_t8152_modeset_stub);
+	drm_mode_copy(&fixture->mode.mode, &fixture->crtc->state->mode);
+	dcp->modes = &fixture->mode;
+	dcp->modes_admitted = true;
+	dcp->iomfb.presentation_paused = true;
+	mutex_init(&dcp->modes_lock);
+
+	for (slept = 0; slept < 2; slept++) {
+		hotplug_set_soc(fixture, slept ? "apple,t8152-dcpext" : "apple,t6041-dcpext");
+		dcp->desktop_external = !slept;
+		dcp->ext272_pipe_off = true;
+		state = hotplug_t8152_commit(test, &ctx);
+		crtc_state = drm_atomic_get_new_crtc_state(&state->base, fixture->crtc);
+		if (crtc_state) {
+			dcp_flush(fixture->crtc, &state->base);
+			KUNIT_EXPECT_EQ(test, fixture->powerons, slept + 1);
+			KUNIT_EXPECT_EQ(test, fixture->modesets, slept + 1);
+			KUNIT_EXPECT_EQ(test, (bool)crtc_state->color_mgmt_changed, slept);
+		}
+		hotplug_t8152_commit_end(state, &ctx);
+	}
+	dcp->modes = NULL;
 }
 
 static void hotplug_dp_before_modeset(struct kunit *test)
@@ -804,6 +1005,9 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_timeout_quiescing_skips_disconnect),
 	KUNIT_CASE(hotplug_timeout_panel_recovers_after_restart),
 	KUNIT_CASE(hotplug_retrain),
+	KUNIT_CASE(hotplug_t8152_modeset_after_sleep),
+	KUNIT_CASE(hotplug_t8152_plug_before_modeset),
+	KUNIT_CASE(hotplug_t8152_flip_after_sleep),
 	KUNIT_CASE(hotplug_dp_before_modeset),
 	KUNIT_CASE(hotplug_inactive_crtc),
 	KUNIT_CASE(hotplug_hdmi_before_modeset),
