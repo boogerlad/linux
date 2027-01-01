@@ -458,6 +458,27 @@ static void cd321x_dp_sid_event(struct cd321x *cd321x)
 	dev_dbg(cd321x->tps.dev, "DP status %#x\n", rx);
 }
 
+/* The mux state of a DisplayPort connection's pin assignment, 0 for none that exists */
+static unsigned long cd321x_dp_mode(u32 data_status)
+{
+	switch (TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT(data_status)) {
+	case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_A:
+		return TYPEC_DP_STATE_A;
+	case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_B:
+		return TYPEC_DP_STATE_B;
+	case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_C:
+		return TYPEC_DP_STATE_C;
+	case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_D:
+		return TYPEC_DP_STATE_D;
+	case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_E:
+		return TYPEC_DP_STATE_E;
+	case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_F:
+		return TYPEC_DP_STATE_F;
+	default:
+		return 0;
+	}
+}
+
 static int cd321x_typec_update_mode(struct tps6598x *tps,
 				    struct cd321x_status *st, bool *display_busy,
 				    bool *held)
@@ -555,26 +576,8 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		unsigned long mode;
 		bool hpd_pulse;
 
-		switch (TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT(st->data_status)) {
-		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_A:
-			mode = TYPEC_DP_STATE_A;
-			break;
-		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_B:
-			mode = TYPEC_DP_STATE_B;
-			break;
-		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_C:
-			mode = TYPEC_DP_STATE_C;
-			break;
-		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_D:
-			mode = TYPEC_DP_STATE_D;
-			break;
-		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_E:
-			mode = TYPEC_DP_STATE_E;
-			break;
-		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_F:
-			mode = TYPEC_DP_STATE_F;
-			break;
-		default:
+		mode = cd321x_dp_mode(st->data_status);
+		if (!mode) {
 			dev_err(tps->dev, "Invalid DP pin assignment\n");
 			return -EINVAL;
 		}
@@ -805,6 +808,7 @@ static void cd321x_macos_boot_detach(struct cd321x *cd321x);
 
 static void cd321x_update_done(struct cd321x *cd321x)
 {
+	cd321x->plug_unapplied = false;
 	tipd_boot_order_done(&cd321x->tps);
 	if (cd321x_pm_mux_done(&cd321x->pm))
 		dev_info(cd321x->tps.dev, "Type-C mux change went through after retrying\n");
@@ -1480,6 +1484,13 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	return 0;
 }
 
+/* Events are about to be acknowledged: a plug's leaves the port to be set up, until it is. */
+static void cd321x_note_plug(struct cd321x *cd321x, u64 event)
+{
+	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
+		cd321x->plug_unapplied = true;
+}
+
 /*
  * The controller raises its interrupt only when events are latched while none
  * were pending, so latched events that are never acknowledged silence the port
@@ -1495,6 +1506,7 @@ static int cd321x_ack_events(struct tps6598x *tps)
 	if (ret || !event)
 		return ret;
 	trace_cd321x_irq(event);
+	cd321x_note_plug(cd321x, event);
 	/* A plug event latched while asleep: a cable came or went, see cd321x_connect() */
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		cd321x->wake_apply = false;
@@ -2030,6 +2042,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 	if (ret)
 		return ret;
 	st->contaminant_event = event & SN201202X_INT_LDCM_UPDATE;
+	cd321x_note_plug(container_of(tps, struct cd321x, tps), event);
 	/* A cable came or went while asleep: the wake's read gets the debounce, see cd321x_connect() */
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		container_of(tps, struct cd321x, tps)->sleep_plug = false;
@@ -2093,6 +2106,7 @@ bool cd321x_sleep_mask(struct tps6598x *tps)
 		return false;
 	}
 	dev_dbg(tps->dev, "sleep: events %#llx acknowledged\n", event);
+	cd321x_note_plug(cd321x, event);
 	/* A controller that was reset is set up again on resume */
 	cd321x_check_setup(cd321x, event);
 	if ((event & SN201202X_INT_LDCM_UPDATE) && tps->contaminant_ops)
@@ -2177,6 +2191,7 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 	if (ret)
 		return ret;
 	low = get_unaligned_le64(event);
+	cd321x_note_plug(cd321x, low);
 	if (low & APPLE_CD_REG_INT_PLUG_EVENT) {
 		cd321x->sleep_plug = false;
 		cd321x->plug_moved = true;
@@ -2296,6 +2311,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 			cd321x_poll_plug_level(cd321x);
 		goto err_unlock;
 	}
+	cd321x_note_plug(cd321x, event);
 	/* A cable came or went: a wake's first read is no longer a quiet one, see cd321x_connect() */
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		cd321x->wake_apply = false;
@@ -3190,7 +3206,10 @@ int tipd_apple_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 	return 0;
 }
 
-/* The ports that can be replugged; tipd_port_replug() looks one up by its USB role switch. */
+/*
+ * The ports that other drivers can ask for: tipd_port_replug() looks one up by its USB role
+ * switch, tipd_port_recheck_display() by its connector.
+ */
 static LIST_HEAD(tipd_ports);
 static DEFINE_MUTEX(tipd_ports_lock);
 
@@ -3409,6 +3428,82 @@ int tipd_port_replug(struct usb_role_switch *sw, u8 seconds)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(tipd_port_replug);
+
+/* Whether the port has the display that its muxes were last set for. Not if it can't be read. */
+static bool cd321x_display_kept(struct cd321x *cd321x)
+{
+	struct tps6598x *tps = &cd321x->tps;
+	struct cd321x_status st = {};
+	u64 event, mask;
+
+	lockdep_assert_held(&tps->lock);
+	if (!cd321x->port_altmode_dp || cd321x->state.alt != cd321x->port_altmode_dp ||
+	    cd321x->plug_unapplied || cd321x->pm.setup_pending ||
+	    (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE))
+		return false;
+	/*
+	 * A reset in the sleep takes the mask with it, and the plug events latched before it. One
+	 * latched since is for the interrupt or the revalidation to acknowledge, as is an event
+	 * that only a controller without the mask reports.
+	 */
+	if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
+	    mask != tipd_apple_irq_mask(tps) ||
+	    tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event) ||
+	    (event & (APPLE_CD_REG_INT_PLUG_EVENT | ~mask)))
+		return false;
+	if (tps6598x_read32(tps, TPS_REG_STATUS, &st.status) ||
+	    tps6598x_read32(tps, TPS_REG_DATA_STATUS, &st.data_status))
+		return false;
+	if (cd321x->dp_sid_valid &&
+	    tps6598x_block_read(tps, TPS_REG_DP_SID_STATUS, &st.dp_sid_status,
+				sizeof(st.dp_sid_status)))
+		return false;
+
+	return (st.status & TPS_STATUS_PLUG_PRESENT) &&
+	       (st.data_status & TPS_DATA_STATUS_DP_CONNECTION) &&
+	       !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+				   CD321X_DATA_STATUS_USB4_CONNECTION)) &&
+	       cd321x_dp_mode(st.data_status) == cd321x->state.mode &&
+	       cd321x_dp_hpd(cd321x, &st);
+}
+
+/**
+ * tipd_port_recheck_display - check a display that was kept over a system sleep
+ * @connector: the port's connector
+ * @gone: gives the display up
+ * @data: for @gone
+ *
+ * A port is set up again only after the thaw. A driver behind its DisplayPort mux that brings the
+ * display back before that, in the state the mux had before the sleep, asks here first whether
+ * the display is still there: no cable came or went since the port was last set up, and the
+ * partner is in the same DisplayPort mode with HPD high. If not, or if the controller can't tell,
+ * @gone is called with the port locked, as for a mux change. So the port is set up after it, and
+ * what is plugged in by then comes as a new display.
+ *
+ * Context: a process that no device's resume waits for. Waits for the controller's own resume.
+ * Return: whether the display is still there.
+ */
+bool tipd_port_recheck_display(struct fwnode_handle *connector, void (*gone)(void *data),
+			       void *data)
+{
+	struct fwnode_handle *parent __free(fwnode_handle) = fwnode_get_parent(connector);
+	struct tps6598x *tps;
+
+	guard(mutex)(&tipd_ports_lock);
+	list_for_each_entry(tps, &tipd_ports, port_node) {
+		if (!parent || dev_fwnode(tps->dev) != parent)
+			continue;
+		device_pm_wait_for_dev(tps->dev, tps->dev);
+		guard(mutex)(&tps->lock);
+		if (cd321x_display_kept(container_of(tps, struct cd321x, tps)))
+			return true;
+		gone(data);
+		return false;
+	}
+	gone(data);
+	return false;
+}
+EXPORT_SYMBOL_GPL(tipd_port_recheck_display);
 
 /*
  * The CD321x attach state, byte 7 of register 0x7e: bit 3 is set once the controller has

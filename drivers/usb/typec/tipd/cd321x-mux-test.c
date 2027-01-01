@@ -14,6 +14,7 @@
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_altmode.h>
+#include <linux/usb/tipd.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 
@@ -160,6 +161,11 @@ struct cd321x_mux_test {
 	unsigned int quiet;
 	unsigned int warned;
 	unsigned int gave_up;
+	/* The controller doesn't answer */
+	bool dead;
+	/* The connector of the port, and the times its display was given up */
+	struct fwnode_handle *connector;
+	unsigned int gone;
 };
 
 static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
@@ -168,6 +174,8 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 	struct cd321x_mux_test *t = context;
 
 	memset(val, 0, val_size);
+	if (t->dead)
+		return -EIO;
 	switch (*(const u8 *)reg) {
 	case TEST_REG_INT_EVENT1:
 		memcpy(val, &t->latched, min(val_size, sizeof(t->latched)));
@@ -1466,6 +1474,250 @@ static void cd321x_mux_waiting_display_unplug_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->cd.display_route_active);
 }
 
+static void cd321x_mux_test_put_connector(void *data)
+{
+	struct cd321x_mux_test *t = data;
+
+	tipd_port_list_del(&t->cd.tps);
+	fwnode_remove_software_node(t->connector);
+}
+
+/* A port with a lit monitor, which its display driver can find by the connector */
+static struct cd321x_mux_test *cd321x_mux_test_lit_display(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_boot_display(test);
+
+	t->connector = fwnode_create_software_node(NULL, dev_fwnode(t->cd.tps.dev));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->connector);
+	tipd_port_list_add(&t->cd.tps);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, cd321x_mux_test_put_connector, t), 0);
+
+	t->display.waits = false;
+	cd321x_mux_test_hpd(t, true);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_TRUE(test, t->cd.display_route_active);
+	memset(t->display.log, 0, sizeof(t->display.log));
+	return t;
+}
+
+static void cd321x_mux_test_gone(void *data)
+{
+	struct cd321x_mux_test *t = data;
+
+	t->gone++;
+}
+
+/* Does the port vouch for the display? If not, that is given up, once. */
+static bool cd321x_mux_test_kept(struct kunit *test, struct cd321x_mux_test *t)
+{
+	unsigned int gone = t->gone;
+	u64 latched = t->latched;
+	bool kept = tipd_port_recheck_display(t->connector, cd321x_mux_test_gone, t);
+
+	KUNIT_EXPECT_EQ(test, t->gone, gone + !kept);
+	/* Asking takes no event from the port, and sets nothing. */
+	KUNIT_EXPECT_EQ(test, t->latched, latched);
+	KUNIT_EXPECT_STREQ(test, t->display.log, "");
+	return kept;
+}
+
+/* The sleep is over: the port is set up again, as the display route sees in @log. */
+static void cd321x_mux_test_wake(struct kunit *test, struct cd321x_mux_test *t, const char *log)
+{
+	tipd_complete(t->cd.tps.dev);
+	flush_delayed_work(&t->cd.resume_work);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->display.log, log);
+	memset(t->display.log, 0, sizeof(t->display.log));
+}
+
+/* The monitor stayed on the port. It is there in the sleep, and after the port is set up. */
+static void cd321x_mux_recheck_same_display_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_lit_display(test);
+	unsigned int sleep;
+
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+	for (sleep = 0; sleep < 2; sleep++) {
+		KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+		KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+		/* Other events say nothing about the plug, and the monitor's HPD is high again. */
+		t->latched |= APPLE_CD_REG_INT_DATA_STATUS_UPDATE | SN201202X_INT_DP_SID_UPDATE;
+		KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+		cd321x_mux_test_wake(test, t, "h");
+		KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+	}
+}
+
+/* What the port reads in the sleep is not that display, or can't be read. */
+static void cd321x_mux_recheck_other_state_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_lit_display(test);
+	static const struct tipd_contaminant_ops contaminant_ops = {};
+	u32 status = t->status, data_status = t->data_status;
+	struct typec_altmode *alt = t->cd.state.alt;
+
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	/* Unplugged */
+	t->status = 0;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->data_status = 0;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->status = status;
+	/* Still a dock, but the display behind it is gone: by either sign of HPD */
+	t->data_status = data_status & ~CD321X_DATA_STATUS_HPD_LEVEL;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->data_status = data_status;
+	t->dp_sid.status_rx = 0;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->dp_sid.status_rx = cpu_to_le32(DP_STATUS_HPD_STATE);
+	/* Other lanes, a tunnel, and no DisplayPort any more */
+	t->data_status = data_status | TPS_DATA_STATUS_USB3_CONNECTION;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->data_status = data_status | CD321X_DATA_STATUS_USB4_CONNECTION;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->data_status = data_status & ~TPS_DATA_STATUS_DP_CONNECTION;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->data_status = data_status;
+	/* The port was last set for another mode, whose number may be that of a DisplayPort one. */
+	t->cd.state.alt = NULL;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->cd.state.alt = alt;
+	/* Liquid in the connector: the port is going to be shut down. */
+	t->cd.tps.contaminant_ops = &contaminant_ops;
+	t->cd.tps.contaminant = TYPEC_CONTAMINANT_LIQUID;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->cd.tps.contaminant = TYPEC_CONTAMINANT_NONE;
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+	t->cd.tps.contaminant_ops = NULL;
+	/* A controller that lost its state, and one that doesn't answer */
+	t->cd.pm.setup_pending = true;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->cd.pm.setup_pending = false;
+	t->dead = true;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->dead = false;
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+	cd321x_mux_test_wake(test, t, "h");
+}
+
+/*
+ * The controller was reset in the sleep: what it had latched before is gone, and its interrupt
+ * mask with it. So no plug event tells whether the cable was out, and the port reads as before.
+ */
+static void cd321x_mux_recheck_reset_controller_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_lit_display(test);
+	u64 mask = t->int_mask;
+
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	t->int_mask = 0;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	/* Another mask of its own, and an event that only this one lets through */
+	t->int_mask = mask | APPLE_CD_REG_INT_STATUS_UPDATE;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->int_mask = mask;
+	t->latched |= APPLE_CD_REG_INT_STATUS_UPDATE;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->latched = 0;
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+
+	/* The thaw finds it out as well, and sets the port up from scratch. */
+	t->int_mask = 0;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	cd321x_mux_test_wake(test, t, "sh");
+	KUNIT_EXPECT_EQ(test, t->int_mask, mask);
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+}
+
+/*
+ * The cable was out, and the port reads as before: another monitor, or this one again. That is
+ * known as long as the port has not been set up since, however many sleeps follow.
+ */
+static void cd321x_mux_recheck_exchanged_display_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_lit_display(test);
+	u8 event[CD321X_WAKE_EVENT_LEN];
+	struct cd321x_sleep_state st;
+	u32 status, data_status;
+	unsigned int wake;
+	int ret;
+
+	/* Latched in the sleep, and not taken yet */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	cd321x_mux_test_wake(test, t, "h");
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+
+	/* Taken by the interrupt, in a dark wake, or while the system wakes */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, t->latched, 0);
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	cd321x_mux_test_wake(test, t, "h");
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+
+	/* Taken as the port is masked for the sleep */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+	cd321x_sleep_mask(&t->cd.tps);
+	KUNIT_EXPECT_EQ(test, t->latched, 0);
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	cd321x_sleep_unmask(&t->cd.tps, true);
+	cd321x_mux_test_wake(test, t, "h");
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+
+	/* Taken by a look at the sleeping port, and by the first reads at the wake */
+	for (wake = 0; wake < 2; wake++) {
+		KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+		t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+		scoped_guard(mutex, &t->cd.tps.lock)
+			ret = wake ? cd321x_wake_events(&t->cd.tps, event, &status, &data_status) :
+				     cd321x_sleep_events(&t->cd.tps, &st);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, t->latched, 0);
+		KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+		cd321x_mux_test_wake(test, t, "h");
+		KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+	}
+
+	/* Taken after the thaw, before the port is set up */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	t->latched |= APPLE_CD_REG_INT_PLUG_EVENT;
+	disable_delayed_work_sync(&t->cd.update_work);
+	tipd_complete(t->cd.tps.dev);
+	flush_delayed_work(&t->cd.resume_work);
+	KUNIT_EXPECT_EQ(test, t->latched, 0);
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	enable_delayed_work(&t->cd.update_work);
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	memset(t->display.log, 0, sizeof(t->display.log));
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+}
+
+/* No port to ask: the display is given up as well. */
+static void cd321x_mux_recheck_no_port_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_lit_display(test);
+	struct fwnode_handle *connector = t->connector;
+
+	/* A connector of no port controller, and one without any parent */
+	t->connector = software_node_fwnode(&cd321x_mux_test_j700_connector);
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->connector = NULL;
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+	t->connector = connector;
+	KUNIT_EXPECT_TRUE(test, cd321x_mux_test_kept(test, t));
+	/* Its driver goes */
+	tipd_port_list_del(&t->cd.tps);
+	KUNIT_EXPECT_FALSE(test, cd321x_mux_test_kept(test, t));
+}
+
 static void cd321x_mux_plug_only_replacement_test(struct kunit *test)
 {
 	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
@@ -1538,6 +1790,11 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_plug_only_replacement_test),
 	KUNIT_CASE(cd321x_mux_power_only_safe_test),
 	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),
+	KUNIT_CASE(cd321x_mux_recheck_same_display_test),
+	KUNIT_CASE(cd321x_mux_recheck_other_state_test),
+	KUNIT_CASE(cd321x_mux_recheck_reset_controller_test),
+	KUNIT_CASE(cd321x_mux_recheck_exchanged_display_test),
+	KUNIT_CASE(cd321x_mux_recheck_no_port_test),
 	{}
 };
 

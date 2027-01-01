@@ -428,7 +428,7 @@ struct tps6598x {
 	 * controller reports (the T8140 and T8142 ports).
 	 */
 	u8 no_hpd_synthesis:1;
-	/* On the list tipd_port_replug() looks a port up on, by its role switch; its replug. */
+	/* On the list that other drivers' requests look a port up on (tipd_ports); its replug. */
 	struct list_head port_node;
 	struct work_struct replug_work;
 	u8 replug_seconds;
@@ -594,6 +594,8 @@ struct cd321x {
 	bool wake_apply;
 	/* cd321x_wake_events() took a plug event, for cd321x_resumed() */
 	bool plug_moved;
+	/* A plug event was taken, asleep or not, and the port has not been set up since */
+	bool plug_unapplied;
 	/* J714s: macOS's USBw 0x00 after an attach is due at the next update */
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */

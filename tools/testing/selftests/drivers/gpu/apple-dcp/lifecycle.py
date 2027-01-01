@@ -431,6 +431,8 @@ struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct typec_mux_state state; bool state_valid, safe_due, display_route_active, cur_partner_is_pd;
  /* A wake's first port state, applied without the debounce until a retry clears it */
  bool sleep_plug, wake_apply;
+ /* A plug event was taken, and the port has not been set up since */
+ bool plug_unapplied;
  bool dp_irq_hpd, dp_sink_reported,dp_sid_valid;
  u32 dp_status,dp_conf; void *port_altmode_dp;
  struct usb_pd_identity cur_partner_identity; void *connector_fwnode, *tbt_switch, *mux; };
