@@ -1279,6 +1279,73 @@ static void apple_sleep_test_coproc_quiesced(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_stopped(&st->dummy_dev));
 }
 
+static unsigned int apple_sleep_test_stop_seq;
+
+static int apple_sleep_test_seq_stop(void *data)
+{
+	*(unsigned int *)data = ++apple_sleep_test_stop_seq;
+	return 0;
+}
+
+/*
+ * The GPU registers before the displays do. Early displays stop before it all the same, others
+ * in the order of their registration. The PMP needs all of them down.
+ */
+static void apple_sleep_test_coproc_display_before_gpu(struct kunit *test)
+{
+	static const struct apple_sleep_ops empty_ops = {};
+	enum { PMP, GPU, DCP, DCPEXT, N };
+	static const unsigned int want[2][N] = {
+		{ [GPU] = 1, [DCP] = 2, [DCPEXT] = 3, [PMP] = 4 },
+		{ [DCP] = 1, [DCPEXT] = 2, [GPU] = 3, [PMP] = 4 },
+	};
+	struct apple_sleep_test_coproc_state *st;
+	unsigned int stopped[N] = {};
+	struct device *dev;
+	int early, i;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	dev = kunit_kcalloc(test, N, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->soc.ops = &empty_ops;
+		st->sleep.soc = &st->soc;
+		apple_sleep = &st->sleep;
+		for (i = 0; i < N; i++) {
+			apple_sleep_coprocs[i].dev = &dev[i];
+			apple_sleep_coprocs[i].ready = true;
+			apple_sleep_coprocs[i].first = i != PMP;
+			apple_sleep_coprocs[i].last_stop = apple_sleep_test_seq_stop;
+			apple_sleep_coprocs[i].data = &stopped[i];
+		}
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	for (early = 0; early < 2; early++) {
+		if (early) {
+			apple_sleep_coproc_set_early(&dev[DCP]);
+			apple_sleep_coproc_set_early(&dev[DCPEXT]);
+		}
+		for (i = 0; i < N; i++) {
+			apple_sleep_coproc_set_ready(&dev[i], true);
+			stopped[i] = 0;
+		}
+		apple_sleep_test_stop_seq = 0;
+		apple_sleep_coprocs_stop(&st->sleep, true);
+		KUNIT_EXPECT_EQ(test, stopped[PMP], 0U);
+		apple_sleep_coprocs_stop(&st->sleep, false);
+		for (i = 0; i < N; i++)
+			KUNIT_EXPECT_EQ_MSG(test, stopped[i], want[early][i], "early %d, slot %d",
+					    early, i);
+	}
+}
+
 /* s2idle lists fit the driver's books, have no duplicates, and exclude wake/core domains. */
 static void apple_sleep_test_s2idle_safety(struct kunit *test)
 {
@@ -8129,6 +8196,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
+	KUNIT_CASE(apple_sleep_test_coproc_display_before_gpu),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),

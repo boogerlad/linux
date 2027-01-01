@@ -2894,16 +2894,19 @@ static struct apple_sleep_coproc *apple_sleep_coprocs_stop_failed(void)
 static void apple_sleep_coprocs_stop(struct apple_sleep *s, bool first)
 {
 	/*
-	 * Slot order, except that the second pass of T6050, or of a SoC with an after_early
-	 * step, stops ANS, then the early ones (SIO), then the rest (PMP), as macOS does.
+	 * Slot order, except that the first pass stops the early ones (a display) before the
+	 * rest (the GPU), as in .enter, and that the second pass of T6050, or of a SoC with an
+	 * after_early step, stops ANS, then the early ones (SIO), then the rest (PMP), as macOS
+	 * does.
 	 */
 	bool ans_first = (s->soc->regions || s->soc->ops->after_early) && !first;
+	bool in_order = first || ans_first;
 	int pass, i;
 
 	if (first)
 		s->pcie_ans_stopped = false;
 	/* macOS's order: ANS, SIO (early), then the rest, PMP among them. */
-	for (pass = ans_first ? 0 : 2; pass < 3; pass++) {
+	for (pass = in_order ? 0 : 2; pass < 3; pass++) {
 		if (ans_first && pass == 1 && s->soc->ops->after_ans)
 			s->soc->ops->after_ans(s);
 		if (ans_first && pass == 2 && s->soc->ops->after_early)
@@ -2912,7 +2915,7 @@ static void apple_sleep_coprocs_stop(struct apple_sleep *s, bool first)
 			struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
 
 			if (!c->dev || !c->ready || c->first != first ||
-			    (ans_first && pass != (c->pcie_ans ? 0 : c->early ? 1 : 2)))
+			    (in_order && pass != (c->pcie_ans ? 0 : c->early ? 1 : 2)))
 				continue;
 			apple_sleep_coproc_stop(s, c);
 		}

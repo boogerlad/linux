@@ -287,6 +287,7 @@ void apple_sleep_enclave_bound(bool bound);
 void apple_sleep_coproc_set_ready(struct device *dev, bool ready);
 /* Already stopped and powered down (e.g. runtime-suspended): skip commit MMIO. */
 void apple_sleep_coproc_set_quiesced(struct device *dev);
+/* Stopped before the others that are not early: the SIO, or a display before the GPU. */
 void apple_sleep_coproc_set_early(struct device *dev);
 
 /* Whether the last step stopped it: after a refused sleep, false means it still runs. */
