@@ -1514,7 +1514,11 @@ fn g17_resources(
     } else if (flags & SLEEP_F_FABRIC_BRIDGE) != 0 {
         return false;
     }
+    peers_valid(flags, peers)
+}
 
+/// Whether each coprocessor has an RTKit instance of its own, and a mailbox that runs its CPU.
+fn peers_valid(flags: u32, peers: &[SleepPeer; 2]) -> bool {
     if peers[0].mbox.is_null()
         // SAFETY: `peers[0].mbox` is a live `apple_mbox` pointer owned by the bound device.
         || unsafe { bindings::apple_mbox_ascwrap_v6_cpu_control(peers[0].mbox.cast()) }.is_null()
