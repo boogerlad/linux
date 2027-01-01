@@ -237,6 +237,7 @@ bool dcp_hdmi_connect_fixed(void *ctx);
 void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
 
 /* dcp-fabric-pm.c */
+bool dcp_typec_ask_port(struct device_node *np, void (*gone)(void *data), void *data);
 void dcp_pmp_work(struct work_struct *work);
 
 #endif /* __APPLE_DCP_FABRIC_INTERNAL_H__ */

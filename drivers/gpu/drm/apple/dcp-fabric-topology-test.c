@@ -772,6 +772,13 @@ struct topology_dpms_hpd {
 	unsigned int unplugs;
 	unsigned int connects;
 	unsigned int activates;
+	/* A kept route: its crossbar output, and the port controller's answer after the sleep */
+	struct mux_control *xbar;
+	int output;
+	unsigned int asked;
+	bool gone;
+	bool taken;
+	unsigned int releases;
 };
 
 static int topology_dpms_unplug_stub(struct platform_device *pdev, u32 port)
@@ -1267,6 +1274,193 @@ static void topology_dpms_off_dark_wake_parked_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, port->dpms_off_unplug_paused);
 }
 
+static int topology_xbar_set(struct mux_control *mux, int state)
+{
+	struct topology_dpms_hpd **ctx = mux_chip_priv(mux->chip);
+
+	(*ctx)->output = state;
+	return 0;
+}
+
+static const struct mux_control_ops topology_xbar_ops = {
+	.set = topology_xbar_set,
+};
+
+/* As dcp_dptx_disconnect_oob() leaves a display whose link is down already */
+static int topology_kept_release_stub(struct platform_device *pdev, u32 port)
+{
+	struct topology_dpms_hpd *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	ctx->releases++;
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	WRITE_ONCE(dcp->typec_connector->connected, false);
+	return 0;
+}
+
+static bool topology_kept_ask_stub(struct device_node *np, void (*gone)(void *data), void *data)
+{
+	struct topology_dpms_hpd *ctx = kunit_get_current_test()->priv;
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct apple_dcp_typec_route *route = dcp->active_typec_route;
+
+	ctx->asked++;
+	if (!ctx->gone)
+		return true;
+	/* A display on another port got the pipeline while the controller was asked. */
+	if (ctx->taken) {
+		dcp->active_typec_route = &ctx->t->route[1][0];
+		ctx->t->port[1].owner = &ctx->t->route[1][0];
+		ctx->t->port[1].hpd = true;
+	}
+	gone(data);
+	if (ctx->taken)
+		dcp->active_typec_route = route;
+	return false;
+}
+
+/* A display on a T8152's USB-C port, lit, with a crossbar that shows what is selected */
+static struct topology_dpms_hpd *topology_kept_init(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_dpms_hpd_init(test, false);
+	struct apple_dcp_typec_route *route = &ctx->t->route[0][0];
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	struct mux_chip *chip;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	chip = devm_mux_chip_alloc(dcp->dev, 1, sizeof(ctx));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, chip);
+	*(struct topology_dpms_hpd **)mux_chip_priv(chip) = ctx;
+	chip->ops = &topology_xbar_ops;
+	chip->mux->states = 2;
+	chip->mux->idle_state = MUX_IDLE_DISCONNECT;
+	KUNIT_ASSERT_EQ(test, devm_mux_chip_register(dcp->dev, chip), 0);
+	ctx->xbar = chip->mux;
+	route->xbar = ctx->xbar;
+	route->mux_index = 1;
+	route->deactivate_xbar_done = false;
+	KUNIT_ASSERT_EQ(test, mux_control_select(ctx->xbar, 1), 0);
+	KUNIT_EXPECT_EQ(test, ctx->output, 1);
+
+	kunit_activate_static_stub(test, dcp_typec_ask_port, topology_kept_ask_stub);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, topology_kept_release_stub);
+	/* The state the port controller had applied before the sleep */
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx->connects + ctx->unplugs, 0U);
+	return ctx;
+}
+
+/* The sleep takes the crossbar's power, and the route has its output back after it. */
+static void topology_kept_sleep(struct kunit *test, struct topology_dpms_hpd *ctx)
+{
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+
+	dcp_typec_route_park(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->output, MUX_IDLE_DISCONNECT);
+	KUNIT_EXPECT_TRUE(test, ctx->t->route[0][0].sleep_parked);
+	dcp_typec_route_unpark(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->output, 1);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->t->port[0].owner, &ctx->t->route[0][0]);
+	KUNIT_EXPECT_TRUE(test, ctx->t->connector[0][0].connected);
+}
+
+/*
+ * The display stayed on its port: its route is used again before the thaw, and the state that the
+ * port controller applies after it changes nothing. The cable that leaves then is an unplug
+ * like any other.
+ */
+static void topology_kept_same_display_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_kept_init(test);
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct typec_mux_state safe = { .mode = TYPEC_STATE_SAFE };
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+	unsigned int sleep;
+
+	for (sleep = 1; sleep <= 2; sleep++) {
+		topology_kept_sleep(test, ctx);
+		dcp_typec_route_recheck(dcp);
+		KUNIT_EXPECT_EQ(test, ctx->asked, sleep);
+		KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+		KUNIT_EXPECT_PTR_EQ(test, port->owner, &ctx->t->route[0][0]);
+		KUNIT_EXPECT_EQ(test, ctx->output, 1);
+		KUNIT_EXPECT_EQ(test, ctx->releases + ctx->unplugs, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->activates + ctx->connects, 0U);
+	}
+
+	KUNIT_ASSERT_EQ(test, dcp_typec_route_set(ctx->mux, &safe), 0);
+	KUNIT_EXPECT_EQ(test, ctx->unplugs, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->output, MUX_IDLE_DISCONNECT);
+}
+
+/*
+ * The port controller can't vouch for the display: the route goes with its crossbar output. The
+ * same state from the controller after the thaw then routes the port anew, as for a new display.
+ */
+static void topology_kept_other_display_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_kept_init(test);
+	struct apple_dcp_typec_port *port = &ctx->t->port[0];
+	struct apple_dcp *dcp = &ctx->t->dcp[0];
+
+	topology_kept_sleep(test, ctx);
+	ctx->gone = true;
+	dcp_typec_route_recheck(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, port->owner, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->output, MUX_IDLE_DISCONNECT);
+	KUNIT_EXPECT_FALSE(test, port->sleep_held);
+	KUNIT_EXPECT_FALSE(test, ctx->t->connector[0][0].connected);
+
+	KUNIT_ASSERT_EQ(test, topology_dpms_send_dp(ctx, DP_STATUS_HPD_STATE, 0), 0);
+	KUNIT_EXPECT_EQ(test, ctx->activates, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, 1U);
+	KUNIT_EXPECT_NOT_NULL(test, port->owner);
+	KUNIT_EXPECT_TRUE(test, ctx->t->connector[0][0].connected);
+
+	/* Without a route, or with a tunnel's, there is nothing to ask. */
+	dcp->active_typec_route = NULL;
+	dcp_typec_route_recheck(dcp);
+	dcp_typec_route_drop(dcp);
+	ctx->t->route[0][0].tunnel = true;
+	dcp->active_typec_route = &ctx->t->route[0][0];
+	dcp_typec_route_recheck(dcp);
+	dcp_typec_route_drop(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->asked, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+}
+
+/* The pipeline drives another display by the time the answer comes: that one stays. */
+static void topology_kept_route_taken_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_kept_init(test);
+
+	topology_kept_sleep(test, ctx);
+	ctx->gone = true;
+	ctx->taken = true;
+	dcp_typec_route_recheck(&ctx->t->dcp[0]);
+	KUNIT_EXPECT_EQ(test, ctx->asked, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->output, 1);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->t->port[1].owner, &ctx->t->route[1][0]);
+	ctx->t->port[1].owner = NULL;
+}
+
+/* A pipeline that did not come back gives the port up without asking. */
+static void topology_kept_pipeline_lost_test(struct kunit *test)
+{
+	struct topology_dpms_hpd *ctx = topology_kept_init(test);
+
+	topology_kept_sleep(test, ctx);
+	dcp_typec_route_drop(&ctx->t->dcp[0]);
+	KUNIT_EXPECT_EQ(test, ctx->asked, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->t->port[0].owner, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->output, MUX_IDLE_DISCONNECT);
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -1285,6 +1479,10 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_dpms_poweron_during_grace_test),
 	KUNIT_CASE(topology_dpms_off_suspend_resume_test),
 	KUNIT_CASE(topology_dpms_off_dark_wake_parked_test),
+	KUNIT_CASE(topology_kept_same_display_test),
+	KUNIT_CASE(topology_kept_other_display_test),
+	KUNIT_CASE(topology_kept_route_taken_test),
+	KUNIT_CASE(topology_kept_pipeline_lost_test),
 	{}
 };
 

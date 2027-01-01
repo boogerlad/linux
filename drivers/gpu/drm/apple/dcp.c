@@ -17790,7 +17790,6 @@ static int dcp_t8152_commit_register(struct apple_dcp *dcp)
  */
 static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 {
-	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
 	struct apple_connector *con;
 	unsigned int port;
 	ktime_t settle;
@@ -17813,7 +17812,8 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 		dcp_s2r_hdmi_irq_disable(dcp);
 	}
 
-	if (!fixed_hdmi) {
+	/* A tunnel's display is released: its router goes down as well, and brings it back. */
+	if (dcp_is_usb4_output(dcp) && !dcp->hdmi_hpd) {
 		s64 release_ms[2];
 
 		ret = dcp_fabric_sleep_release(dcp, release_ms);
@@ -17836,8 +17836,6 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 			for (port = 0; port < ARRAY_SIZE(dcp->dptxport); port++)
 				dcp->dptxport[port].release_timed_out =
 					dcp->dptxport[port].connected;
-		if (!fixed_hdmi)
-			dcp_fabric_sleep_done(dcp);
 		dcp_t8152_link_queue(dcp);
 		return ret;
 	}
@@ -17853,8 +17851,7 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 	}
 
 	dcp_s2r_ext_quiesce_endpoints(dcp);
-	if (fixed_hdmi)
-		dcp_typec_route_park(dcp);
+	dcp_typec_route_park(dcp);
 	dcp_edr_tick_stop(dcp);
 
 	ret = dcp_t8152_wait_audio_dma_idle(dcp);
@@ -17902,10 +17899,7 @@ static int dcp_t8152_s2r_suspend(struct apple_dcp *dcp)
 
 err_unwind_running:
 	/* The PM core calls no resume after this. */
-	if (fixed_hdmi)
-		dcp_typec_route_unpark(dcp);
-	else
-		dcp_fabric_sleep_done(dcp);
+	dcp_typec_route_unpark(dcp);
 	iomfb_pause_presentation(dcp, false);
 	dcp_t8152_link_queue(dcp);
 	return (ret == -ETIMEDOUT || ret == -ETIME) ? -EBUSY : ret;
@@ -17964,6 +17958,10 @@ static void dcp_t8152_link_up(struct apple_dcp *dcp)
 	}
 	dcp->t8152_link_down = false;
 
+	if (dcp->t8152_port_unchecked) {
+		dcp->t8152_port_unchecked = false;
+		dcp_typec_route_recheck(dcp);
+	}
 	/* A link that the suspend failed to release still has its converter on. */
 	if (dcp->fixed_phy && dcp->hdmi_hpd && !READ_ONCE(dcp->dptxport[0].connected)) {
 		/* After a refused sleep as well: its converter has been off. */
@@ -18069,7 +18067,6 @@ static void dcp_t8152_link_stop(struct apple_dcp *dcp)
 static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
-	bool fixed_hdmi = dcp->fixed_phy && dcp->hdmi_hpd;
 	bool stopped = dcp_commit_stop_disarm(dcp);
 	int ret;
 
@@ -18093,8 +18090,7 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 		ret = READ_ONCE(dcp->crashed) ? -EIO : 0;
 		dev_info(dcp->dev, "T8152 S2R: sleep refused: firmware runs on: %d\n", ret);
 	}
-	if (fixed_hdmi)
-		dcp_typec_route_unpark(dcp);
+	dcp_typec_route_unpark(dcp);
 	if (ret) {
 		dcp_s2r_find_darts(dcp);
 		if (dcp->s2r_disp_dart)
@@ -18104,8 +18100,7 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 		dcp_s2r_put_darts(dcp);
 		WRITE_ONCE(dcp->crashed, true);
 		WRITE_ONCE(dcp->ext_relinking, false);
-		if (!fixed_hdmi)
-			dcp_fabric_sleep_done(dcp);
+		dcp_typec_route_drop(dcp);
 		/* Without its firmware the display counts as unplugged (dcp_hotplug()). */
 		if (dcp->connector)
 			dcp_queue_hotplug(dcp->connector);
@@ -18121,8 +18116,8 @@ static int dcp_t8152_s2r_resume(struct apple_dcp *dcp)
 		dcp->dptxport[1].connected = false;
 	}
 	iomfb_pause_presentation(dcp, false);
-	if (!fixed_hdmi)
-		dcp_fabric_sleep_done(dcp);
+	/* The port controller has slept as well: is the display still there? */
+	dcp->t8152_port_unchecked = true;
 	/* A dark wake sleeps again at once. The link waits: dcp_s2r_dark_finish() if it doesn't. */
 	dcp->s2r_dark_held = pm_dark_wake();
 	if (dcp->s2r_dark_held)

@@ -1166,6 +1166,8 @@ struct apple_dcp {
 	 * again. The Type-C work and the HDMI HPD interrupt are off until then.
 	 */
 	bool t8152_link_down;
+	/* T8152: whether the display of a kept USB-C route is still there is to be checked. */
+	bool t8152_port_unchecked;
 	/*
 	 * A T6030 external processor in the main DRM device: the kernel starts
 	 * its firmware on first use, its modes come from the attached display.

@@ -96,9 +96,14 @@ struct dcp_s2r_test_ctx {
 	struct completion link_go;
 	struct delayed_work link_release;
 	bool plug_at_connect;
+	bool connect_blocks;
+	struct completion connecting;
+	struct completion connect_go;
 	struct apple_dcp_typec_port port;
 	struct apple_dcp_typec_route route;
 	unsigned int typec_connects;
+	unsigned int port_asked;
+	bool port_changed;
 	unsigned int powerons;
 	unsigned int poweroffs;
 };
@@ -2604,6 +2609,7 @@ static void dcp_s2r_test_t8152_cleanup(void *data)
 
 	dcp_hdmi_disable(ctx->dcp);
 	complete_all(&ctx->link_go);
+	complete_all(&ctx->connect_go);
 	cancel_delayed_work_sync(&ctx->link_release);
 	flush_work(&ctx->dcp->ext_link_work);
 	cancel_delayed_work_sync(&ctx->dcp->ext_plug_wq);
@@ -2674,6 +2680,10 @@ static int dcp_s2r_test_t8152_connect(struct apple_dcp *dcp, u32 port)
 
 	if (dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out)
 		return 0;
+	if (ctx->connect_blocks) {
+		complete(&ctx->connecting);
+		wait_for_completion(&ctx->connect_go);
+	}
 	KUNIT_EXPECT_TRUE(test, dcp->typec_work_enabled);
 	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
 	if (dcp_is_typec_output(dcp)) {
@@ -2718,6 +2728,8 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_setup(struct kunit *test,
 	ctx->test = test;
 	init_completion(&dcp->typec_iomfb_hpd_ready);
 	init_completion(&ctx->link_go);
+	init_completion(&ctx->connecting);
+	init_completion(&ctx->connect_go);
 	INIT_DELAYED_WORK(&ctx->link_release, dcp_s2r_test_link_release);
 	INIT_WORK(&dcp->ext_link_work, dcp_s2r_test_link_work);
 	INIT_DELAYED_WORK(&dcp->ext_plug_wq, dcp_ext_plug_work);
@@ -2795,6 +2807,17 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hdmi_setup(struct kunit *test)
 	return ctx;
 }
 
+/* The port controller's answer. One that can't vouch for the display has it given up. */
+static bool dcp_s2r_test_ask_port(struct device_node *np, void (*gone)(void *data), void *data)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(NULL);
+
+	ctx->port_asked++;
+	if (ctx->port_changed)
+		gone(data);
+	return !ctx->port_changed;
+}
+
 static int dcp_s2r_test_typec_disconnect(struct platform_device *pdev, u32 port)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -2833,6 +2856,7 @@ static void dcp_s2r_test_t8152_port(struct kunit *test, struct dcp_s2r_test_ctx 
 	dcp->typec_connector = &ctx->con;
 	dcp->typec_cable_connected = true;
 	dcp_s2r_test_t8152_display(ctx);
+	kunit_activate_static_stub(test, dcp_typec_ask_port, dcp_s2r_test_ask_port);
 	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, dcp_s2r_test_typec_disconnect);
 }
 
@@ -2842,6 +2866,17 @@ static struct dcp_s2r_test_ctx *dcp_s2r_t8152_hybrid_setup(struct kunit *test)
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_hdmi_setup(test);
 
 	ctx->dcp->fixed_connector = &ctx->idle_con;
+	dcp_s2r_test_t8152_port(test, ctx);
+	return ctx;
+}
+
+/* T8152's second processor, for USB-C ports only */
+static struct dcp_s2r_test_ctx *dcp_s2r_t8152_typec_setup(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_setup(test, &apple_dcp_hw_t8152_dcpext,
+							   "apple,t8152-dcpext");
+
+	ctx->dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp_s2r_test_t8152_port(test, ctx);
 	return ctx;
 }
@@ -3092,6 +3127,11 @@ static void dcp_s2r_t8152_hybrid_not_released(struct kunit *test)
 	dcp_s2r_test_t8152_not_released(test, dcp_s2r_t8152_hybrid_setup(test));
 }
 
+static void dcp_s2r_t8152_typec_not_released(struct kunit *test)
+{
+	dcp_s2r_test_t8152_not_released(test, dcp_s2r_t8152_typec_setup(test));
+}
+
 /* The display stays off without its firmware, and the next deep sleep is refused. */
 static void dcp_s2r_test_t8152_lost(struct kunit *test, bool slept)
 {
@@ -3210,6 +3250,11 @@ static void dcp_s2r_t8152_hybrid_crtc_on(struct kunit *test)
 	dcp_s2r_test_t8152_crtc_on(test, dcp_s2r_t8152_hybrid_setup(test));
 }
 
+static void dcp_s2r_t8152_typec_crtc_on(struct kunit *test)
+{
+	dcp_s2r_test_t8152_crtc_on(test, dcp_s2r_t8152_typec_setup(test));
+}
+
 /*
  * T8152: the display leaves while its plug is waited for. That ends the wait: its CRTC goes off
  * as after any unplug, and the next display is powered on as any other.
@@ -3255,6 +3300,11 @@ static void dcp_s2r_t8152_hdmi_left(struct kunit *test)
 static void dcp_s2r_t8152_hybrid_left(struct kunit *test)
 {
 	dcp_s2r_test_t8152_left(test, dcp_s2r_t8152_hybrid_setup(test));
+}
+
+static void dcp_s2r_t8152_typec_left(struct kunit *test)
+{
+	dcp_s2r_test_t8152_left(test, dcp_s2r_t8152_typec_setup(test));
 }
 
 /* On other SoCs such a CRTC keeps its state while its display relinks. */
@@ -3418,6 +3468,15 @@ static void dcp_s2r_t8152_hdmi_dark_wake(struct kunit *test)
 	dcp_s2r_test_t8152_dark_wakes(test, dcp_s2r_t8152_hdmi_setup(test));
 }
 
+static void dcp_s2r_t8152_typec_dark_wake(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_typec_setup(test);
+
+	dcp_s2r_test_t8152_dark_wakes(test, ctx);
+	/* Once for each link that came back */
+	KUNIT_EXPECT_EQ(test, ctx->port_asked, 2U);
+}
+
 /*
  * T8152: the suspend after a dark wake fails. That brings the link back, and the end of this
  * sleep's transition, which finishes a dark wake otherwise, must not take it down again.
@@ -3446,45 +3505,50 @@ static void dcp_s2r_t8152_hdmi_dark_wake_failed(struct kunit *test)
 	dcp_s2r_test_t8152_dark_wake_failed(test, dcp_s2r_t8152_hdmi_setup(test));
 }
 
-/*
- * T8152: the USB-C port held for the sleep is free again after it, refused or not, and with
- * or without the firmware: another processor may drive its display. That left with the sleep,
- * so there is no link to set up, and nobody waits for a plug.
- */
-static void dcp_s2r_t8152_port_given_back(struct kunit *test)
+static void dcp_s2r_t8152_typec_dark_wake_failed(struct kunit *test)
 {
-	struct apple_dcp_typec_port *port = kunit_kzalloc(test, sizeof(*port), GFP_KERNEL);
-	enum { REFUSED, SLEPT, CRASHED, N };
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_typec_setup(test);
+
+	dcp_s2r_test_t8152_dark_wake_failed(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->port_asked, 1U);
+}
+
+/*
+ * T8152: the route of a USB-C display stays over the sleep. Its port controller is asked once
+ * before the link is used again. If it doesn't vouch for the display, the port is free, for
+ * what it finds there after the thaw, and DRM learns that the display left.
+ */
+static void dcp_s2r_t8152_typec_port(struct kunit *test)
+{
+	enum { REFUSED, SLEPT, CHANGED, N };
 	unsigned int how;
 
-	KUNIT_ASSERT_NOT_NULL(test, port);
 	for (how = REFUSED; how < N; how++) {
-		struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_setup(test, &apple_dcp_hw_t8152_dcpext,
-								   "apple,t8152-dcpext");
+		struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_typec_setup(test);
+		struct apple_dcp_typec_port *port = &ctx->port;
 		struct apple_dcp *dcp = ctx->dcp;
+		bool kept = how != CHANGED;
 
-		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
 		dcp_s2r_test_t8152_held(test, ctx, true);
-		/* As dcp_fabric_sleep_release() leaves it */
-		port->sleep_held = true;
-		port->applied_valid = true;
-		dcp->typec_routes[0].port = port;
-		dcp->nr_typec_routes = 1;
-		WRITE_ONCE(dcp->crashed, how == CRASHED);
+		KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, how != REFUSED), 0);
+		dcp_s2r_test_t8152_resumed(test, ctx);
+		KUNIT_EXPECT_PTR_EQ(test, port->owner, &ctx->route);
+		KUNIT_EXPECT_EQ(test, ctx->port_asked, 0U);
 
-		KUNIT_EXPECT_EQ(test, dcp_s2r_test_deep_resume(dcp, how == SLEPT), 0);
-		KUNIT_EXPECT_EQ(test, ctx->nops, how == SLEPT);
+		ctx->port_changed = !kept;
+		dcp_s2r_test_link(test, ctx, 1);
+		KUNIT_EXPECT_EQ(test, ctx->port_asked, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->typec_connects, kept);
+		KUNIT_EXPECT_PTR_EQ(test, port->owner, kept ? &ctx->route : NULL);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, kept ? &ctx->route : NULL);
+		KUNIT_EXPECT_EQ(test, port->applied_valid, kept);
 		KUNIT_EXPECT_FALSE(test, port->sleep_held);
-		KUNIT_EXPECT_FALSE(test, port->applied_valid);
-		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
-		if (how == CRASHED)
-			KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
-		else
-			dcp_s2r_test_link(test, ctx, 1);
-		KUNIT_EXPECT_EQ(test, ctx->typec_connects, 0U);
-		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_plug_wait));
-		dcp_s2r_test_t8152_held(test, ctx, how == CRASHED);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->con.connected), kept);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->ext_relinking), kept);
+		dcp_s2r_test_t8152_held(test, ctx, false);
+		if (kept)
+			dcp_s2r_test_t8152_plug(test, ctx);
 	}
 }
 
@@ -3546,6 +3610,11 @@ static void dcp_s2r_t8152_hybrid_overdue(struct kunit *test)
 	dcp_s2r_test_t8152_overdue(test, dcp_s2r_t8152_hybrid_setup(test));
 }
 
+static void dcp_s2r_t8152_typec_overdue(struct kunit *test)
+{
+	dcp_s2r_test_t8152_overdue(test, dcp_s2r_t8152_typec_setup(test));
+}
+
 /*
  * T8152: the plug comes just as the wait for it ends. The wait ends under the lock that the plug
  * takes next, so the display can't be taken away after it. This needs a second CPU.
@@ -3570,6 +3639,59 @@ static void dcp_s2r_t8152_plug_at_limit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
 }
 
+/* T8152: without its firmware a processor keeps no port. Another one may drive the display. */
+static void dcp_s2r_t8152_typec_port_freed(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_typec_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	ctx->rtkit_wake_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	KUNIT_EXPECT_FALSE(test, work_busy(&dcp->ext_link_work));
+	KUNIT_EXPECT_EQ(test, ctx->port_asked, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->port.owner, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, NULL);
+	KUNIT_EXPECT_FALSE(test, ctx->port.sleep_held || ctx->port.applied_valid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->con.connected));
+}
+
+/* T8152: the suspend failed, so the port controller has not slept and has nothing to add. */
+static void dcp_s2r_t8152_typec_failed_suspend(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_typec_setup(test);
+
+	ctx->register_ret = -ENOSPC;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(ctx->dcp), -ENOSPC);
+	dcp_s2r_test_t8152_resumed(test, ctx);
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_EQ(test, ctx->port_asked, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->typec_connects, 1U);
+	dcp_s2r_test_t8152_plug(test, ctx);
+}
+
+/*
+ * T8152: a display behind a Thunderbolt tunnel is released for the sleep, and its router hands
+ * it back. Neither the link work nor DRM waits for that.
+ */
+static void dcp_s2r_t8152_tunnel(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_t8152_typec_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	ctx->route.tunnel = true;
+	dcp->dptxport[0].connected = false;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(dcp), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
+	dcp_s2r_test_link(test, ctx, 1);
+	KUNIT_EXPECT_EQ(test, ctx->port_asked, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->typec_connects, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->ext_relinking));
+	dcp_s2r_test_t8152_held(test, ctx, false);
+}
+
 /*
  * T8152: the HDMI port's processor drives a display on a USB-C port. That is where it is
  * connected again. A tunnel stays with it over the sleep, and so does not count as on its way.
@@ -3585,6 +3707,7 @@ static void dcp_s2r_test_t8152_hybrid(struct kunit *test, bool tunnel)
 	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(dcp, true), 0);
 	dcp_s2r_test_link(test, ctx, 1);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, &ctx->route);
+	KUNIT_EXPECT_EQ(test, ctx->port_asked, !tunnel);
 	KUNIT_EXPECT_EQ(test, ctx->typec_connects, !tunnel);
 	KUNIT_EXPECT_EQ(test, ctx->hdmi_connects, 0U);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->ext_plug_wait), !tunnel);
@@ -3624,6 +3747,38 @@ static void dcp_s2r_t8152_no_display(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->ext_plug_wq));
 		dcp_s2r_test_t8152_held(test, ctx, false);
 	}
+}
+
+/* HDMI's link takes its time. The one on USB-C is set up, used and taken down meanwhile. */
+static void dcp_s2r_t8152_two_links(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *hdmi = dcp_s2r_t8152_hdmi_setup(test);
+	struct dcp_s2r_test_ctx *typec;
+
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(hdmi->dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(hdmi->dcp, true), 0);
+	hdmi->connect_blocks = true;
+	complete(&hdmi->link_go);
+	wait_for_completion(&hdmi->connecting);
+
+	typec = dcp_s2r_t8152_typec_setup(test);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(typec->dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_resume(typec->dcp, true), 0);
+	dcp_s2r_test_link(test, typec, 1);
+	KUNIT_EXPECT_EQ(test, typec->typec_connects, 1U);
+	dcp_s2r_test_t8152_plug(test, typec);
+	KUNIT_EXPECT_EQ(test, dcp_poweron(to_platform_device(typec->dcp->dev)), 0);
+	KUNIT_EXPECT_EQ(test, typec->powerons, 1U);
+
+	/* Nothing of it has reached the other display. */
+	KUNIT_EXPECT_TRUE(test, work_busy(&hdmi->dcp->ext_link_work));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(hdmi->dcp->ext_relinking));
+	KUNIT_ASSERT_EQ(test, dcp_s2r_test_deep_suspend(typec->dcp), 0);
+	KUNIT_EXPECT_EQ(test, hdmi->powerons, 0U);
+	complete(&hdmi->connect_go);
+	flush_work(&hdmi->dcp->ext_link_work);
+	KUNIT_EXPECT_EQ(test, hdmi->hdmi_connects, 1U);
+	dcp_s2r_test_t8152_plug(test, hdmi);
 }
 
 /* T8152: an unbind waits for the link work too, and leaves nothing that still comes. */
@@ -3722,22 +3877,32 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8152_crashed_before_link),
 	KUNIT_CASE(dcp_s2r_t8152_hdmi_not_released),
 	KUNIT_CASE(dcp_s2r_t8152_hybrid_not_released),
+	KUNIT_CASE(dcp_s2r_t8152_typec_not_released),
 	KUNIT_CASE(dcp_s2r_t8152_hdmi_crtc_on),
 	KUNIT_CASE(dcp_s2r_t8152_hybrid_crtc_on),
+	KUNIT_CASE(dcp_s2r_t8152_typec_crtc_on),
 	KUNIT_CASE(dcp_s2r_t8152_hdmi_left),
 	KUNIT_CASE(dcp_s2r_t8152_hybrid_left),
+	KUNIT_CASE(dcp_s2r_t8152_typec_left),
 	KUNIT_CASE(dcp_s2r_relinking_crtc_elsewhere),
 	KUNIT_CASE(dcp_s2r_t8152_early_plug),
 	KUNIT_CASE(dcp_s2r_t8152_no_plug),
 	KUNIT_CASE(dcp_s2r_t8152_no_display),
 	KUNIT_CASE(dcp_s2r_t8152_next_sleep),
 	KUNIT_CASE(dcp_s2r_t8152_hdmi_dark_wake),
+	KUNIT_CASE(dcp_s2r_t8152_typec_dark_wake),
 	KUNIT_CASE(dcp_s2r_t8152_hdmi_dark_wake_failed),
+	KUNIT_CASE(dcp_s2r_t8152_typec_dark_wake_failed),
 	KUNIT_CASE(dcp_s2r_t8152_hybrid_direct),
 	KUNIT_CASE(dcp_s2r_t8152_hybrid_tunnel),
-	KUNIT_CASE(dcp_s2r_t8152_port_given_back),
+	KUNIT_CASE(dcp_s2r_t8152_typec_port),
 	KUNIT_CASE(dcp_s2r_t8152_hybrid_overdue),
+	KUNIT_CASE(dcp_s2r_t8152_typec_overdue),
 	KUNIT_CASE(dcp_s2r_t8152_plug_at_limit),
+	KUNIT_CASE(dcp_s2r_t8152_typec_port_freed),
+	KUNIT_CASE(dcp_s2r_t8152_typec_failed_suspend),
+	KUNIT_CASE(dcp_s2r_t8152_tunnel),
+	KUNIT_CASE(dcp_s2r_t8152_two_links),
 	KUNIT_CASE(dcp_s2r_t8152_unbind),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_s2r_t8152_hibernation),

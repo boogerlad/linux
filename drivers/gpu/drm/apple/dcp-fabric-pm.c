@@ -10,6 +10,7 @@
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/dp-tunnel.h>
+#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -424,15 +425,15 @@ void dcp_typec_route_unpark(struct apple_dcp *dcp)
  * Returns 1 if a display was released, 0 if the pipeline drove none, or an error with the
  * port not held. @ms: how long the display's release and the port's took.
  */
-int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+static int dcp_fabric_sleep_release_locked(struct apple_dcp *dcp, s64 ms[2])
 {
 	struct apple_dcp_typec_route *route;
 	struct apple_dcp_typec_port *port;
 	ktime_t start;
 	int ret;
 
+	lockdep_assert_held(&dcp_typec_fabric_lock);
 	ms[0] = ms[1] = 0;
-	guard(mutex)(&dcp_typec_fabric_lock);
 	route = dcp->active_typec_route;
 	if (!route)
 		return 0;
@@ -521,6 +522,97 @@ unhold:
 	port->sleep_held = false;
 	port->applied_valid = false;
 	return ret;
+}
+
+int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	return dcp_fabric_sleep_release_locked(dcp, ms);
+}
+
+struct dcp_kept_route {
+	struct apple_dcp *dcp;
+	struct apple_dcp_typec_route *route;
+};
+
+/*
+ * A direct route that stayed over a sleep is given up after all, as it would have been before
+ * the sleep (dcp_fabric_sleep_release()) and with the port free at once. The port controller
+ * applies the port's state after the thaw, and what is plugged in comes as a new display.
+ */
+static void dcp_kept_route_drop(void *data)
+{
+	struct dcp_kept_route *kept = data;
+	struct apple_dcp *dcp = kept->dcp;
+	s64 ms[2];
+	int ret;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	/* Another display took the pipeline meanwhile. */
+	if (dcp->active_typec_route != kept->route)
+		return;
+	ret = dcp_fabric_sleep_release_locked(dcp, ms);
+	kept->route->port->sleep_held = false;
+	if (ret < 0)
+		dev_warn(dcp->dev, "display route not given up after the sleep: %d\n", ret);
+}
+
+static bool dcp_kept_route_get(struct apple_dcp *dcp, struct dcp_kept_route *kept)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	kept->dcp = dcp;
+	kept->route = dcp->active_typec_route;
+	return kept->route && !kept->route->tunnel;
+}
+
+/* For a pipeline that did not come back from the sleep: another one may drive its display. */
+void dcp_typec_route_drop(struct apple_dcp *dcp)
+{
+	struct dcp_kept_route kept;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		if (!dcp_kept_route_get(dcp, &kept))
+			return;
+	dcp_kept_route_drop(&kept);
+}
+
+/* tipd_port_recheck_display() of the port at the connector @np, if its driver is there */
+bool dcp_typec_ask_port(struct device_node *np, void (*gone)(void *data), void *data)
+{
+	bool (*recheck)(struct fwnode_handle *connector, void (*gone)(void *data), void *data);
+	bool there;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_ask_port, np, gone, data);
+	recheck = symbol_get(tipd_port_recheck_display);
+	if (!recheck) {
+		gone(data);
+		return false;
+	}
+	there = recheck(of_fwnode_handle(np), gone, data);
+	symbol_put(tipd_port_recheck_display);
+	return there;
+}
+
+/*
+ * A direct route stayed over a sleep (dcp_typec_route_park()) and is to bring its display back
+ * before the port's state is applied after the thaw. Only the port controller knows whether
+ * that display is still there. If it is gone, or another one may have taken its place, the
+ * route is given up: it must neither light another display in this one's mode nor wait for
+ * one that left.
+ */
+void dcp_typec_route_recheck(struct apple_dcp *dcp)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct dcp_kept_route kept;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (!dcp_kept_route_get(dcp, &kept))
+			return;
+		np = of_node_get(kept.route->port->connector_np);
+	}
+	if (!dcp_typec_ask_port(np, dcp_kept_route_drop, &kept))
+		dev_info(dcp->dev, "%pOF: display of before the sleep not confirmed, set up anew\n",
+			 np);
 }
 
 /*
