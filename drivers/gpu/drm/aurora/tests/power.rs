@@ -560,17 +560,10 @@ mod suite {
         assert_eq!(
             ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6041))), quiet, 0), Err(EOPNOTSUPP)
         );
-        for spec in chip::CHIPS
-            .iter()
-            .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
-        {
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
             ok!(ctl.cancel());
         }
-        assert_eq!(
-            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
-            Err(EOPNOTSUPP)
-        );
     }
 
     /// The GPU is held powered across a sleep that saves the SGX SRAM when its firmware may power
@@ -612,10 +605,10 @@ mod suite {
             assert!(veto || !ctl.vetoes_deep(false));
         }
         assert!(vetoed > 0);
-        for id in [0x8152, 0x6041] {
+        for (id, vetoes) in [(0x6041, true), (0x8152, false)] {
             let spec = ok!(chip::lookup_by_id(id));
-            assert!(sleep::StageAController::new()
-                .vetoes_deep(sleep::live_clients_supported(spec)));
+            assert_eq!(sleep::StageAController::new()
+                .vetoes_deep(sleep::live_clients_supported(spec)), vetoes);
         }
     }
 
@@ -663,7 +656,7 @@ mod suite {
         assert!(seen);
     }
 
-    /// Commit-stopped GPUs (including M5 T8142/T6050 and Tier 3 M1/M2) stay parked across
+    /// Commit-stopped GPUs (including M5 T8142/T6050, M6 and Tier 3 M1/M2) stay parked across
     /// consecutive dark wakes and restart cleanly on normal wake or refused re-sleep, while
     /// pinning closed if a dark-wake re-sleep wake error hits `park_failed()`.
     #[test]
@@ -671,7 +664,7 @@ mod suite {
         use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
         use sleep::{StageAQuiescence as Q, StageAState as St};
 
-        for id in [0x8103, 0x8112, 0x8122, 0x8132, 0x8140, 0x6040, 0x6050, 0x8142] {
+        for id in [0x8103, 0x8112, 0x8122, 0x8132, 0x8140, 0x6040, 0x6050, 0x8142, 0x8152] {
             let spec = ok!(chip::lookup_by_id(id));
             assert_eq!(spec.sleep_stop, chip::SleepStop::Commit);
         }
@@ -769,17 +762,13 @@ mod suite {
             let mut m = dual; m.flags &= !flag; checks!(!sleep::supported(&m));
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
-        for spec in chip::CHIPS
-            .iter()
-            .filter(|s| s.hal_gen >= 300 && !s.has_flag(chip::CHIP_F_PSD_POWER))
-        {
+        for spec in chip::CHIPS.iter().filter(|s| s.hal_gen >= 300) {
             checks!(sleep::supported(spec));
             let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
             checks!(!sleep::supported(&b));
             let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
             checks!(!sleep::supported(&no_prep));
         }
-        checks!(!sleep::supported(ok!(chip::lookup_by_id(0x8152))));
         eqs!(
             sleep::policy_flags(t8122) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
